@@ -25,5 +25,7 @@
   "panel.copied": "Copied",
   "panel.publicIp": "Public IP",
   "panel.publicIpUnknown": "unavailable",
-  "panel.copyPublicIp": "Copy public IP"
+  "panel.copyPublicIp": "Copy public IP",
+  "notify.keyTaken": "VPN key %1 is already taken",
+  "notify.keyTakenBody": "It runs: %1. Set another key: omarchy bar set sergey-frv.openfortivpn toggleKey \"SUPER + CTRL + V\""
 }

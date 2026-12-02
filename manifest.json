@@ -23,7 +23,8 @@
     "defaults": {
       "refreshIntervalSec": 15,
       "notifyOnConnect": true,
-      "publicIpLookup": true
+      "publicIpLookup": true,
+      "toggleKey": "SUPER + ALT + V"
     },
     "schema": [
       {
@@ -46,6 +47,12 @@
         "type": "boolean",
         "label": "Look up the public IP (one request to www.cloudflare.com per connect)",
         "defaultValue": true
+      },
+      {
+        "key": "toggleKey",
+        "type": "string",
+        "label": "Key that connects the last profile or disconnects (empty: none)",
+        "defaultValue": "SUPER + ALT + V"
       }
     ]
   }

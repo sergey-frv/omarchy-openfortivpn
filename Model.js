@@ -261,6 +261,93 @@ function transitionNotice(prev, next, expectingDrop) {
   return null
 }
 
+// The key that toggles the tunnel. The plugin binds it in Hyprland itself
+// (see toggleBindArgv); the bind raises TOGGLE_EVENT, which the service
+// handles. The setting value is untrusted: it becomes part of a Lua string.
+var TOGGLE_EVENT = "sergey-frv.openfortivpn:toggle"
+var DEFAULT_TOGGLE_KEY = "SUPER + ALT + V"
+// The description of the plugin's bind: tells it apart from other binds in
+// `hyprctl binds -j`.
+var TOGGLE_DESCRIPTION = "OpenFortiVPN: toggle"
+var MODIFIER_BITS = {
+  SHIFT: 1, CAPS: 2, CTRL: 4, CONTROL: 4, ALT: 8, MOD1: 8, MOD2: 16, MOD3: 32,
+  SUPER: 64, WIN: 64, LOGO: 64, MOD4: 64, META: 64, MOD5: 128
+}
+
+// A Hyprland chord such as "SUPER + ALT + V": up to six parts joined by "+",
+// each letters, digits or "_". Anything else, the empty string included,
+// is "": no key.
+function validKeyChord(value) {
+  if (typeof value !== "string") return ""
+  var parts = value.split("+").map(function (part) { return part.trim() })
+  if (parts.length > 6) return ""
+  for (var i = 0; i < parts.length; i++) {
+    if (!/^[A-Za-z0-9_]{1,24}$/.test(parts[i])) return ""
+  }
+  return parts.join(" + ")
+}
+
+// hyprctl eval that replaces the plugin's bind with one on the chord, or only
+// removes it when the chord is "". The bind handle lives in Hyprland's Lua
+// state, so a second call (a shell restart, a changed setting) removes the
+// first bind instead of adding another. A config reload drops the bind: the
+// service calls this again on the configreloaded event.
+function toggleBindArgv(chord) {
+  var key = validKeyChord(chord)
+  var lua = "local old = _G.sergey_frv_openfortivpn_toggle; " +
+    "if old and tostring(old) ~= \"HL.Keybind(expired)\" then old:remove() end; " +
+    "_G.sergey_frv_openfortivpn_toggle = nil"
+  if (key !== "") {
+    lua += "; _G.sergey_frv_openfortivpn_toggle = hl.bind(\"" + key + "\", hl.dsp.event(\"" + TOGGLE_EVENT +
+      "\"), { description = \"" + TOGGLE_DESCRIPTION + "\" })"
+  }
+  return ["hyprctl", "eval", lua]
+}
+
+// Another bind of Hyprland on the chord, read from `hyprctl binds -j`: its
+// description (or its dispatcher when it has none), "" when the chord is
+// free. Binds of a submap other than the global one, and the plugin's own,
+// do not count. A bind on a scan code ("code:55") is listed without its key
+// and cannot be matched. Output that does not parse counts as free.
+function toggleKeyConflict(chord, raw) {
+  var key = validKeyChord(chord)
+  if (key === "") return ""
+  var parts = key.split(" + ")
+  var mask = 0
+  for (var i = 0; i < parts.length - 1; i++) {
+    var bit = MODIFIER_BITS[parts[i].toUpperCase()]
+    if (bit === undefined) return ""
+    mask |= bit
+  }
+  var name = parts[parts.length - 1].toLowerCase()
+  var binds
+  try {
+    binds = JSON.parse(String(raw || ""))
+  } catch (e) {
+    return ""
+  }
+  if (!Array.isArray(binds)) return ""
+  for (var j = 0; j < binds.length; j++) {
+    var b = binds[j]
+    if (!b || typeof b !== "object") continue
+    if (b.description === TOGGLE_DESCRIPTION) continue
+    if (b.submap && b.submap !== "") continue
+    if (b.mouse === true) continue
+    if (b.modmask !== mask || String(b.key || "").toLowerCase() !== name) continue
+    var what = cleanText(String(b.description || ""), 80)
+    if (what === "") what = cleanText(String(b.dispatcher || "") + " " + String(b.arg || ""), 80)
+    return what !== "" ? what : "?"
+  }
+  return ""
+}
+
+// What the toggle key does in a state: "down" while the tunnel is up or
+// connecting, "up" (the profile of the last connect) otherwise, including
+// after a failure.
+function toggleAction(state) {
+  return state === "up" || state === "connecting" ? "down" : "up"
+}
+
 // Folds one parsed status into the tracker. A failure stays visible ("sticky")
 // after the CLI falls back to down, until the user acts or the tunnel comes
 // back up or starts connecting.
@@ -365,6 +452,9 @@ function noticeArgv(notice, tr) {
   } else if (notice.kind === "failed") {
     summary = profile !== "" ? fill(t("notify.failed", "VPN %1 failed"), profile) : t("notify.failedNoProfile", "VPN failed")
     body = String(notice.message || "")
+  } else if (notice.kind === "keyTaken") {
+    summary = fill(t("notify.keyTaken", "VPN key %1 is already taken"), validKeyChord(notice.key))
+    body = fill(t("notify.keyTakenBody", "It runs: %1. Set another key: omarchy bar set sergey-frv.openfortivpn toggleKey \"SUPER + CTRL + V\""), String(notice.by || ""))
   } else if (notice.kind === "disconnected") {
     summary = profile !== "" ? fill(t("notify.disconnected", "VPN %1 disconnected"), profile) : t("notify.disconnectedNoProfile", "VPN disconnected")
   } else {
@@ -417,6 +507,13 @@ if (typeof module !== "undefined") {
     safeLoginUrl: safeLoginUrl,
     neutralizeMarkup: neutralizeMarkup,
     parseStatus: parseStatus,
+    toggleAction: toggleAction,
+    TOGGLE_EVENT: TOGGLE_EVENT,
+    DEFAULT_TOGGLE_KEY: DEFAULT_TOGGLE_KEY,
+    validKeyChord: validKeyChord,
+    TOGGLE_DESCRIPTION: TOGGLE_DESCRIPTION,
+    toggleKeyConflict: toggleKeyConflict,
+    toggleBindArgv: toggleBindArgv,
     validIpv4: validIpv4,
     validIp: validIp,
     publicIpArgv: publicIpArgv,

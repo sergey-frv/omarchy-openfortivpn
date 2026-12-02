@@ -308,3 +308,51 @@ test("public address: parsed from Cloudflare's trace, validated, refetched after
   assert.equal(Model.publicIpStale(1000, 62000), true)
   assert.equal(Model.publicIpStale(5000, 1000), true)
 })
+
+test("toggleAction disconnects an up or connecting tunnel and connects otherwise", () => {
+  assert.equal(Model.toggleAction("up"), "down")
+  assert.equal(Model.toggleAction("connecting"), "down")
+  assert.equal(Model.toggleAction("down"), "up")
+  assert.equal(Model.toggleAction("failed"), "up")
+  assert.equal(Model.toggleAction("missing"), "up")
+})
+
+test("validKeyChord accepts Hyprland chords and rejects anything that could leave the Lua string", () => {
+  assert.equal(Model.validKeyChord("SUPER + ALT + V"), "SUPER + ALT + V")
+  assert.equal(Model.validKeyChord("super+alt+v"), "super + alt + v")
+  assert.equal(Model.validKeyChord("SUPER + code:55"), "")
+  assert.equal(Model.validKeyChord('SUPER + V") os.execute("x'), "")
+  assert.equal(Model.validKeyChord(""), "")
+  assert.equal(Model.validKeyChord(null), "")
+})
+
+test("toggleBindArgv replaces the plugin's bind, or only removes it without a key", () => {
+  const bind = Model.toggleBindArgv("SUPER + ALT + V")
+  assert.deepEqual(bind.slice(0, 2), ["hyprctl", "eval"])
+  assert.match(bind[2], /old:remove\(\)/)
+  assert.match(bind[2], /hl\.bind\("SUPER \+ ALT \+ V", hl\.dsp\.event\("sergey-frv\.openfortivpn:toggle"\)/)
+  const off = Model.toggleBindArgv("")
+  assert.match(off[2], /old:remove\(\)/)
+  assert.doesNotMatch(off[2], /hl\.bind/)
+})
+
+test("toggleKeyConflict names another global bind on the chord and ignores the plugin's own", () => {
+  const binds = JSON.stringify([
+    { key: "V", modmask: 72, submap: "", description: "OpenFortiVPN: toggle", dispatcher: "__lua", arg: "" },
+    { key: "v", modmask: 68, submap: "", description: "Clipboard", dispatcher: "__lua", arg: "" },
+    { key: "V", modmask: 72, submap: "resize", description: "In a submap", dispatcher: "__lua", arg: "" },
+    { key: "B", modmask: 72, submap: "", description: "", dispatcher: "exec", arg: "brave" },
+  ])
+  assert.equal(Model.toggleKeyConflict("SUPER + ALT + V", binds), "")
+  assert.equal(Model.toggleKeyConflict("SUPER + CTRL + V", binds), "Clipboard")
+  assert.equal(Model.toggleKeyConflict("super + alt + b", binds), "exec brave")
+  assert.equal(Model.toggleKeyConflict("SUPER + ALT + V", "not json"), "")
+  assert.equal(Model.toggleKeyConflict("HYPER + V", binds), "")
+})
+
+test("noticeArgv for a taken key names the key and the bind that holds it", () => {
+  const argv = Model.noticeArgv({ kind: "keyTaken", key: "SUPER + CTRL + V", by: "Clipboard" }, null)
+  assert.equal(argv[0], "notify-send")
+  assert.match(argv[4], /SUPER \+ CTRL \+ V/)
+  assert.match(argv[5], /Clipboard/)
+})

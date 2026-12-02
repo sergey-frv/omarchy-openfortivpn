@@ -1,5 +1,6 @@
 import QtQuick
 import Quickshell
+import Quickshell.Hyprland
 import Quickshell.Io
 import qs.Commons as Commons
 import "Model.js" as Model
@@ -204,6 +205,82 @@ Item {
     root.tracker = Model.acknowledgeFailure(root.tracker)
     Quickshell.execDetached([root.cliPath, "down"])
     afterAction()
+  }
+
+  // The toggle key from the widget settings; "" when switched off or invalid.
+  readonly property string toggleKey: Model.validKeyChord(String(setting("toggleKey", Model.DEFAULT_TOGGLE_KEY)))
+  onToggleKeyChanged: bindToggleKey()
+
+  // The plugin binds its key in Hyprland itself, as a custom event (see
+  // Model.toggleBindArgv), unless another bind already holds the chord: then
+  // the plugin's bind is removed and a notification names the other bind,
+  // once for each key and bind.
+  property string _bindsOutput: ""
+  property string _keyNotified: ""
+  function bindToggleKey() {
+    if (root.toggleKey === "") {
+      Quickshell.execDetached(Model.toggleBindArgv(""))
+      return
+    }
+    if (bindsProcess.running) return
+    root._bindsOutput = ""
+    bindsProcess.running = true
+  }
+
+  function applyBinds() {
+    var by = Model.toggleKeyConflict(root.toggleKey, root._bindsOutput)
+    if (by === "") {
+      root._keyNotified = ""
+      Quickshell.execDetached(Model.toggleBindArgv(root.toggleKey))
+      return
+    }
+    Quickshell.execDetached(Model.toggleBindArgv(""))
+    console.warn("sergey-frv.openfortivpn: key", root.toggleKey, "is taken by", by)
+    var seen = root.toggleKey + "\n" + by
+    if (root._keyNotified === seen) return
+    root._keyNotified = seen
+    notify({ kind: "keyTaken", key: root.toggleKey, by: by })
+  }
+
+  Process {
+    id: bindsProcess
+    running: false
+    command: ["hyprctl", "binds", "-j"]
+    stdout: StdioCollector { id: bindsStdout; waitForEnd: true; onStreamFinished: root._bindsOutput = text }
+    onExited: function(exitCode) {
+      root._bindsOutput = String(bindsStdout.text || root._bindsOutput || "")
+      root.applyBinds()
+    }
+  }
+
+  Component.onCompleted: bindToggleKey()
+  Component.onDestruction: Quickshell.execDetached(Model.toggleBindArgv(""))
+
+  Connections {
+    target: Hyprland
+    function onRawEvent(event) {
+      if (!event) return
+      if (event.name === "configreloaded") root.bindToggleKey()
+      else if (event.name === "custom" && event.data === Model.TOGGLE_EVENT) root.toggleTunnel()
+    }
+  }
+
+  // Connects the profile of the last connect, which the CLI remembers, so it
+  // also works right after a shell restart.
+  function upLast() {
+    if (!root.installed) return
+    root.expectingDrop = false
+    root.tracker = Model.acknowledgeFailure(root.tracker)
+    // Detached, as in up().
+    Quickshell.execDetached([root.cliPath, "up", "--last"])
+    afterAction()
+  }
+
+  // The toggle key: disconnect while up or connecting, otherwise connect the
+  // last profile.
+  function toggleTunnel() {
+    if (Model.toggleAction(root.vpnState) === "down") down()
+    else upLast()
   }
 
   function openLoginUrl() {

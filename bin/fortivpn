@@ -9,6 +9,8 @@ set -euo pipefail
 PROFILE_DIR="/etc/openfortivpn"
 SAML_PORT=8020 # default port of openfortivpn --saml-login
 PROFILE_RE='^[A-Za-z0-9_-]+$'
+# The profile of the last `up`, for `up --last` and `toggle`
+LAST_PROFILE_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/fortivpn/last-profile"
 SAML_URL_RE="Authenticate at '(https?://[^']+)'"
 
 # Prompts only on a terminal: the shell plugin runs us detached
@@ -156,6 +158,20 @@ failure_message() {
   printf '%s\n' "$message"
 }
 
+# The profile of the last `up`, when it still exists; nothing otherwise
+last_profile() {
+  local profile
+  [[ -r "$LAST_PROFILE_FILE" ]] || return 0
+  profile="$(head -n 1 "$LAST_PROFILE_FILE")"
+  [[ "$profile" =~ $PROFILE_RE && -f "$PROFILE_DIR/$profile.conf" ]] && printf '%s\n' "$profile"
+  return 0
+}
+
+remember_profile() {
+  mkdir -p "$(dirname "$LAST_PROFILE_FILE")" 2>/dev/null &&
+    printf '%s\n' "$1" >"$LAST_PROFILE_FILE" 2>/dev/null || true
+}
+
 require_profile() {
   local profile="$1"
   [[ "$profile" =~ $PROFILE_RE && -f "$PROFILE_DIR/$profile.conf" ]] ||
@@ -291,8 +307,11 @@ cmd_up() {
   local profile="${1:-}" unit other state old invocation
   local -a others=()
 
+  # --last: the profile of the last `up`; without one, as if no profile was named
+  [[ "$profile" == "--last" ]] && profile="$(last_profile)"
   [[ -n "$profile" ]] || profile="$(choose_profile)"
   require_profile "$profile"
+  remember_profile "$profile"
   unit="$(unit_of "$profile")"
 
   # Only one tunnel at a time: every profile creates ppp0
@@ -351,6 +370,15 @@ cmd_down() {
   for unit in "${units[@]}"; do
     success "Disconnected $(profile_of "$unit")"
   done
+}
+
+# Disconnects a tunnel that is up or connecting, otherwise connects the profile of the last `up`
+cmd_toggle() {
+  if [[ -n "$(instances_in active activating)" ]]; then
+    cmd_down
+  else
+    cmd_up --last
+  fi
 }
 
 # IPv4 address of the tunnel interface; every profile creates ppp0
@@ -450,7 +478,9 @@ Commands:
   profiles [--json]   List profiles
   up [profile]        Connect; stops any other tunnel first. Without a profile:
                       the only one, or a choice on a terminal
+  up --last           Connect the profile of the last \`up\`; without one, as \`up\`
   down                Disconnect
+  toggle              Disconnect when up or connecting, otherwise \`up --last\`
   status [--json]     Show the state: down, connecting, up or failed
   log [profile]       Show the journal of the profile, or of the current or last tunnel
   -h, --help          Show this help
@@ -471,6 +501,7 @@ case "$command" in
 profiles) cmd_profiles "$@" ;;
 up) cmd_up "$@" ;;
 down) cmd_down ;;
+toggle) cmd_toggle ;;
 status) cmd_status "$@" ;;
 log) cmd_log "$@" ;;
 -h | --help | help) usage ;;

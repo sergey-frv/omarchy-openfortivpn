@@ -156,6 +156,7 @@ Panel {
     function refreshProfiles() {}
     function up(name) {}
     function down() {}
+    function toggleTunnel() {}
     function openLoginUrl() {}
     function openLog() {}
     function copyIp() { return false }
@@ -214,6 +215,7 @@ Panel {
     function toggle(): void { root.toggle() }
     function refresh(): string { vpn.refresh(); vpn.refreshProfiles(); return "ok" }
     function down(): string { vpn.down(); return "ok" }
+    function toggleVpn(): string { vpn.toggleTunnel(); return "ok" }
     function status(): string { return vpn.statusText }
   }
 

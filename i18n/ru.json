@@ -25,5 +25,7 @@
   "panel.copied": "Скопировано",
   "panel.publicIp": "Внешний IP",
   "panel.publicIpUnknown": "недоступен",
-  "panel.copyPublicIp": "Скопировать внешний IP"
+  "panel.copyPublicIp": "Скопировать внешний IP",
+  "notify.keyTaken": "Клавиша VPN %1 уже занята",
+  "notify.keyTakenBody": "На ней: %1. Другая клавиша: omarchy bar set sergey-frv.openfortivpn toggleKey \"SUPER + CTRL + V\""
 }
