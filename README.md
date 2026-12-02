@@ -66,7 +66,9 @@ work-old | vpn-old.example.com:10443/staff |
 
   ```bash
   fortivpn up [profile]      # connect; asks for the profile when there are several
+  fortivpn up --last         # connect the profile of the last `up`
   fortivpn down              # disconnect
+  fortivpn toggle            # disconnect when up or connecting, otherwise `up --last`
   fortivpn status [--json]   # down | connecting | up | failed; the address and start time when up
   fortivpn profiles [--json]
   fortivpn log [profile]     # journal of the last connection attempt
@@ -75,6 +77,19 @@ work-old | vpn-old.example.com:10443/staff |
   `fortivpn status --json` prints
   `{"profile", "state", "url", "message", "ip", "since"}`: `url` is the SAML login link while connecting,
   `message` the reason of a failure, `ip` the tunnel's IPv4 address and `since` the Unix time it came up.
+
+  Every `up` writes its profile to `~/.local/state/fortivpn/last-profile`. Without a remembered profile, or when
+  that profile is gone from `/etc/openfortivpn`, `up --last` behaves as `up` without a profile.
+
+- **Key**: `Super+Alt+V` disconnects the tunnel when it is up or connecting, and otherwise connects the profile of
+  the last `up`. The widget binds the key in Hyprland itself, as the custom event
+  `sergey-frv.openfortivpn:toggle`, and binds it again after `hyprctl reload`. Another chord goes to the widget's
+  `toggleKey` setting (`omarchy bar set sergey-frv.openfortivpn toggleKey "SUPER + CTRL + V"`); an empty value
+  removes the key. When another global bind of Hyprland already holds the chord, the widget leaves that bind alone,
+  does not bind its own, and shows a notification that names the other bind; a bind on a scan code (`code:55`) is
+  not recognised. The key goes through the widget, so a disconnect from it is not reported as a dropped tunnel.
+  Scripts reach the same toggle with `omarchy-shell sergey-frv.openfortivpn toggleVpn`; without a running shell,
+  `fortivpn toggle` does it from the command line.
 
 ### Login over SSH
 
