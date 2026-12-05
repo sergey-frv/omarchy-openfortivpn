@@ -524,6 +524,277 @@ test_usage_names_the_paste() {
 }
 
 # ────────────────────────────────────────────────────────────────────────────────
+#  Wrapper that restarts the SAML listener
+# ────────────────────────────────────────────────────────────────────────────────
+
+WRAPPER="$ROOT/system/openfortivpn-saml"
+FAKE="$TMP/fake-openfortivpn"
+
+LISTENING="INFO:   Listening for SAML login on port 8020"
+GIVE_UP="ERROR:  Finally failed to retrieve SAML authentication token"
+TUNNEL_UP="INFO:   Tunnel is up and running."
+CLOSED="INFO:   Closed connection to gateway."
+
+# The fake openfortivpn the wrapper runs through OPENFORTIVPN_BIN. The lines it prints are the ones above.
+cat >"$FAKE" <<'EOF'
+#!/usr/bin/env bash
+# Fake openfortivpn for the tests of system/openfortivpn-saml.
+# FAKE_RUNS lists the behaviour of each run, the last one repeats; the counter FAKE_DIR/count tells the runs
+# apart. Every run appends its arguments to FAKE_DIR/args. A run that waits writes "<its PID> <parent PID>"
+# to FAKE_DIR/ready and waits until FAKE_DIR/release exists, at most 10 s.
+
+LISTENING="INFO:   Listening for SAML login on port 8020"
+GIVE_UP="ERROR:  Finally failed to retrieve SAML authentication token"
+TUNNEL_UP="INFO:   Tunnel is up and running."
+CLOSED="INFO:   Closed connection to gateway."
+
+n=$(($(cat "$FAKE_DIR/count" 2>/dev/null || echo 0) + 1))
+echo "$n" >"$FAKE_DIR/count"
+printf '%s\n' "$*" >>"$FAKE_DIR/args"
+read -ra runs <<<"$FAKE_RUNS"
+((n <= ${#runs[@]})) || n=${#runs[@]}
+
+wait_for_release() {
+  local i
+  echo "$$ $PPID" >"$FAKE_DIR/ready.tmp"
+  mv "$FAKE_DIR/ready.tmp" "$FAKE_DIR/ready"
+  for ((i = 0; i < 100; i++)); do
+    [[ -e "$FAKE_DIR/release" ]] && return 0
+    sleep 0.1
+  done
+  exit 99
+}
+
+case "${runs[n - 1]}" in
+  give-up)
+    printf '%s\n' "$LISTENING" "$GIVE_UP"
+    exit 1
+    ;;
+  tunnel)
+    printf '%s\n' "$LISTENING" "  two leading spaces" 'a back\slash \n' "$TUNNEL_UP"
+    printf '%s' "last line without a newline"
+    exit 0
+    ;;
+  error)
+    printf '%s\n' "ERROR:  Could not authenticate to gateway."
+    exit 3
+    ;;
+  up-then-give-up)
+    printf '%s\n' "$TUNNEL_UP" "$GIVE_UP"
+    exit 1
+    ;;
+  up-until-term)
+    trap 'printf "%s\n" "$CLOSED"; exit 2' TERM
+    printf '%s\n' "$TUNNEL_UP"
+    wait_for_release
+    exit 0
+    ;;
+  give-up-on-term)
+    trap 'printf "%s\n" "$GIVE_UP"; exit 1' TERM
+    printf '%s\n' "$LISTENING"
+    wait_for_release
+    exit 0
+    ;;
+  close-then-exit-5)
+    exec >&- 2>&-
+    wait_for_release
+    exit 5
+    ;;
+  wait-for-login)
+    printf '%s\n' "$LISTENING"
+    wait_for_release
+    exit 0
+    ;;
+esac
+EOF
+chmod +x "$FAKE"
+
+# start_wrapper <profile> <fake runs>: starts the wrapper against the fake in the background, inside a child
+# bash that ends the output with "status N" and reports on stderr when the wrapper was killed by a signal.
+# Sets WRAPPER_DIR, the state of the fake and the output of the case, and WRAPPER_RUNNER, the child bash
+start_wrapper() {
+  WRAPPER_DIR="$(mktemp -d "$TMP/wrapper.XXXXXX")"
+  FAKE_PID=""
+  WRAPPER_PID=""
+  env OPENFORTIVPN_BIN="$FAKE" FAKE_DIR="$WRAPPER_DIR" FAKE_RUNS="$2" \
+    bash -c '"$1" "$2"; echo "status $?"' wrapper-test "$WRAPPER" "$1" \
+    >"$WRAPPER_DIR/out" 2>"$WRAPPER_DIR/err" </dev/null &
+  WRAPPER_RUNNER=$!
+}
+
+# runs_program <pid> <path>: the process <pid> runs the script <path>
+runs_program() {
+  [[ "$(tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null)" == *"$2"* ]]
+}
+
+# wait_ready: waits at most 5 s until a waiting run of the fake is ready; sets FAKE_PID and WRAPPER_PID.
+# Returns 1 when it is not ready, or when the processes are not the fake and the wrapper of this case,
+# so a test never signals a process it did not start
+wait_ready() {
+  local i fake wrapper
+  for ((i = 0; i < 50; i++)); do
+    if [[ -s "$WRAPPER_DIR/ready" ]]; then
+      read -r fake wrapper <"$WRAPPER_DIR/ready"
+      runs_program "$fake" "$FAKE" && runs_program "$wrapper" "$WRAPPER" || return 1
+      FAKE_PID="$fake"
+      WRAPPER_PID="$wrapper"
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
+# finish_wrapper <name>: lets a waiting fake go and waits for the child bash at most 10 s; kills what is left
+# of the case after that. Sets OUT (the wrapper's output), STATUS (its exit status), ERR (stderr of the child
+# bash) and RUNS (the number of runs of the fake)
+finish_wrapper() {
+  local i pid
+  : >"$WRAPPER_DIR/release"
+  for ((i = 0; i < 100; i++)); do
+    kill -0 "$WRAPPER_RUNNER" 2>/dev/null || break
+    sleep 0.1
+  done
+  if kill -0 "$WRAPPER_RUNNER" 2>/dev/null; then
+    fail "$1: the wrapper ends within 10 s"
+    for pid in $(pgrep -P "$WRAPPER_RUNNER"); do
+      pkill -KILL -P "$pid"
+      kill -KILL "$pid"
+    done
+    kill -KILL "$WRAPPER_RUNNER"
+  fi
+  wait "$WRAPPER_RUNNER" 2>/dev/null
+  OUT="$(sed '$d' "$WRAPPER_DIR/out")"
+  STATUS="$(tail -n 1 "$WRAPPER_DIR/out" | sed -n 's/^status //p')"
+  ERR="$(<"$WRAPPER_DIR/err")"
+  RUNS="$(cat "$WRAPPER_DIR/count" 2>/dev/null || echo 0)"
+}
+
+# lines <line>...: the lines joined as the output of a command
+lines() {
+  printf '%s\n' "$@"
+}
+
+test_wrapper_restarts_after_give_up() {
+  local name="wrapper after two give-ups"
+  start_wrapper work "give-up give-up tunnel"
+  finish_wrapper "$name"
+  assert_eq "$name: three runs" 3 "$RUNS"
+  assert_eq "$name: every line passed through unchanged and in order" \
+    "$(lines "$LISTENING" "$GIVE_UP" "$LISTENING" "$GIVE_UP" \
+      "$LISTENING" "  two leading spaces" 'a back\slash \n' "$TUNNEL_UP" "last line without a newline")" \
+    "$OUT"
+  assert_eq "$name: exits with the status of the last run" 0 "$STATUS"
+  assert_eq "$name: every run gets the profile's config and --saml-login" \
+    "-c /etc/openfortivpn/work.conf --saml-login" "$(sort -u "$WRAPPER_DIR/args")"
+  assert_eq "$name: nothing on stderr" "" "$ERR"
+}
+
+test_wrapper_other_error() {
+  local name="wrapper on another error"
+  start_wrapper work "error tunnel"
+  finish_wrapper "$name"
+  assert_eq "$name: one run" 1 "$RUNS"
+  assert_eq "$name: exits with the status of openfortivpn" 3 "$STATUS"
+  assert_eq "$name: passes the error through" "ERROR:  Could not authenticate to gateway." "$OUT"
+}
+
+test_wrapper_give_up_after_tunnel() {
+  local name="wrapper on a give-up line after the tunnel came up"
+  start_wrapper work "up-then-give-up tunnel"
+  finish_wrapper "$name"
+  assert_eq "$name: one run" 1 "$RUNS"
+  assert_eq "$name: exits with the status of openfortivpn" 1 "$STATUS"
+  assert_eq "$name: passes the lines through" "$(lines "$TUNNEL_UP" "$GIVE_UP")" "$OUT"
+}
+
+test_wrapper_term_while_up() {
+  local name="wrapper on SIGTERM while the tunnel is up"
+  start_wrapper work "up-until-term tunnel"
+  if wait_ready; then
+    kill -TERM "$WRAPPER_PID" "$FAKE_PID"
+  else
+    fail "$name: the fake gets ready"
+  fi
+  finish_wrapper "$name"
+  assert_eq "$name: passes the shutdown line through" "$(lines "$TUNNEL_UP" "$CLOSED")" "$OUT"
+  assert_eq "$name: one run" 1 "$RUNS"
+  assert_eq "$name: exits with the status of openfortivpn" 2 "$STATUS"
+  assert_not_contains "$name: not killed by the signal" "Terminated" "$ERR"
+}
+
+test_wrapper_term_then_give_up() {
+  local name="wrapper on SIGTERM followed by the give-up line"
+  start_wrapper work "give-up-on-term tunnel"
+  if wait_ready; then
+    kill -TERM "$WRAPPER_PID" "$FAKE_PID"
+  else
+    fail "$name: the fake gets ready"
+  fi
+  finish_wrapper "$name"
+  assert_eq "$name: one run" 1 "$RUNS"
+  assert_eq "$name: exits with the status of openfortivpn" 1 "$STATUS"
+  assert_eq "$name: passes the lines through" "$(lines "$LISTENING" "$GIVE_UP")" "$OUT"
+}
+
+test_wrapper_term_during_wait() {
+  local name="wrapper on SIGTERM after openfortivpn closed its output"
+  start_wrapper work "close-then-exit-5"
+  if wait_ready; then
+    # Time for the wrapper to see the end of the output and wait for the exit status
+    sleep 0.2
+    kill -TERM "$WRAPPER_PID"
+    sleep 0.2
+  else
+    fail "$name: the fake gets ready"
+  fi
+  finish_wrapper "$name"
+  assert_eq "$name: exits with the status of openfortivpn" 5 "$STATUS"
+  assert_eq "$name: one run" 1 "$RUNS"
+  assert_not_contains "$name: not killed by the signal" "Terminated" "$ERR"
+}
+
+test_wrapper_openfortivpn_killed() {
+  local name
+
+  name="wrapper when SIGTERM kills openfortivpn during the login"
+  start_wrapper work "wait-for-login tunnel"
+  if wait_ready; then
+    kill -TERM "$WRAPPER_PID" "$FAKE_PID"
+  else
+    fail "$name: the fake gets ready"
+  fi
+  finish_wrapper "$name"
+  assert_contains "$name: ends by SIGTERM itself" "Terminated" "$ERR"
+  assert_eq "$name: the parent sees the status of SIGTERM" 143 "$STATUS"
+  assert_eq "$name: one run" 1 "$RUNS"
+  assert_eq "$name: passes the lines through" "$LISTENING" "$OUT"
+
+  name="wrapper when only openfortivpn is killed by SIGTERM"
+  start_wrapper work "wait-for-login tunnel"
+  if wait_ready; then
+    kill -TERM "$FAKE_PID"
+  else
+    fail "$name: the fake gets ready"
+  fi
+  finish_wrapper "$name"
+  assert_contains "$name: ends by SIGTERM itself" "Terminated" "$ERR"
+  assert_eq "$name: one run" 1 "$RUNS"
+}
+
+test_wrapper_invalid_profile() {
+  local profile
+  for profile in "bad/name" "../work" "a b" ""; do
+    start_wrapper "$profile" "tunnel"
+    finish_wrapper "wrapper with the profile '$profile'"
+    assert_eq "wrapper with the profile '$profile': prints the error as openfortivpn does" \
+      "ERROR:  invalid profile '$profile'" "$OUT"
+    assert_eq "wrapper with the profile '$profile': exits 1" 1 "$STATUS"
+    assert_eq "wrapper with the profile '$profile': openfortivpn is not run" 0 "$RUNS"
+  done
+}
+
+# ────────────────────────────────────────────────────────────────────────────────
 
 test_source_guard
 test_help
@@ -557,6 +828,14 @@ test_follow_invocation_end_of_input
 test_follow_invocation_last_line_without_newline
 test_follow_invocation_detached
 test_usage_names_the_paste
+test_wrapper_restarts_after_give_up
+test_wrapper_other_error
+test_wrapper_give_up_after_tunnel
+test_wrapper_term_while_up
+test_wrapper_term_then_give_up
+test_wrapper_term_during_wait
+test_wrapper_openfortivpn_killed
+test_wrapper_invalid_profile
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 ((failed == 0))

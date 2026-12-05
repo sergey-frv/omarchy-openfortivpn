@@ -243,17 +243,17 @@ flag, a cookie mode.
 - Create: `system/openfortivpn-saml`
 - Modify: `tests/fortivpn.test.sh`
 
-- [ ] add a fake openfortivpn to the tests: its behaviour comes from an environment variable, a counter file tells the runs apart
-- [ ] write a test: two give-ups, then a tunnel → three runs; every line passed through unchanged and in order, including a line with leading spaces and a backslash and a last line without a newline
-- [ ] write a test: another error → one run, the wrapper exits with the status of openfortivpn
-- [ ] write a test: the give-up line after `Tunnel is up and running.` → no further run
-- [ ] write a test: SIGTERM to the wrapper and the fake at once while the tunnel is up → the line the fake prints on shutdown is passed through, no further run, the status of the fake
-- [ ] write a test: on SIGTERM the fake prints the give-up line and exits 1 → no further run (this fails without the flag)
-- [ ] write a test: the fake closes its output, sleeps, then exits 5; SIGTERM reaches the wrapper during the sleep → the wrapper exits 5
-- [ ] write a test: the fake is killed by SIGTERM while it waits for the login → the wrapper ends by SIGTERM itself, not with an exit code (the parent bash reports `Terminated` for it)
-- [ ] write a test: an invalid profile name → `ERROR:  invalid profile '<name>'`, non-zero exit, openfortivpn not run
-- [ ] create `system/openfortivpn-saml` (mode 755 in git)
-- [ ] run tests - must pass before task 7
+- [x] add a fake openfortivpn to the tests: its behaviour comes from an environment variable, a counter file tells the runs apart
+- [x] write a test: two give-ups, then a tunnel → three runs; every line passed through unchanged and in order, including a line with leading spaces and a backslash and a last line without a newline
+- [x] write a test: another error → one run, the wrapper exits with the status of openfortivpn
+- [x] write a test: the give-up line after `Tunnel is up and running.` → no further run
+- [x] write a test: SIGTERM to the wrapper and the fake at once while the tunnel is up → the line the fake prints on shutdown is passed through, no further run, the status of the fake
+- [x] write a test: on SIGTERM the fake prints the give-up line and exits 1 → no further run (this fails without the flag)
+- [x] write a test: the fake closes its output, sleeps, then exits 5; SIGTERM reaches the wrapper during the sleep → the wrapper exits 5
+- [x] write a test: the fake is killed by SIGTERM while it waits for the login → the wrapper ends by SIGTERM itself, not with an exit code (the parent bash reports `Terminated` for it)
+- [x] write a test: an invalid profile name → `ERROR:  invalid profile '<name>'`, non-zero exit, openfortivpn not run
+- [x] create `system/openfortivpn-saml` (mode 755 in git)
+- [x] run tests - must pass before task 7
 
 ### Task 7: Install and remove the wrapper
 
