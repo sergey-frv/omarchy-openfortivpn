@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+
+# SAML login for openfortivpn@.service: runs openfortivpn for one profile and starts it again while the login
+# is not done. Install as /usr/local/lib/openfortivpn-saml, root-owned, mode 755: the unit runs it as root.
+#
+# openfortivpn waits for the SAML redirect for about 50 s, then logs "Finally failed to retrieve SAML
+# authentication token" and exits. The wrapper starts it again after that line, as long as the tunnel never
+# came up and the unit is not being stopped; TimeoutStartSec of the unit ends the attempt.
+# Any other end of openfortivpn ends the wrapper the same way: with its exit status, or by its signal.
+#
+# No `set -e`: if the wrapper died while the tunnel is up, openfortivpn would lose the reader of its output.
+
+OPENFORTIVPN_BIN="${OPENFORTIVPN_BIN:-/usr/bin/openfortivpn}"
+GIVE_UP_LINE="Finally failed to retrieve SAML authentication token"
+TUNNEL_UP_LINE="Tunnel is up and running."
+
+profile="${1:-}"
+# ASCII letters and digits listed one by one: in a UTF-8 locale, which systemd passes on from locale.conf,
+# the ranges A-Z, a-z and 0-9 also match letters and digits such as é or ²
+if [[ ! "$profile" =~ ^[0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-]+$ ]]; then
+  # The format of openfortivpn's own errors, which `fortivpn` shows when the unit fails
+  printf "ERROR:  invalid profile '%s'\n" "$profile"
+  exit 1
+fi
+
+# systemd sends SIGTERM to the whole control group. The wrapper keeps reading until openfortivpn has taken
+# the tunnel down, and does not start it again. An ignored signal would be inherited by openfortivpn.
+terminated=""
+interrupted=""
+trap 'terminated=1; interrupted=1' TERM
+
+while :; do
+  gave_up=""
+  tunnel_up=""
+
+  # The explicit exec makes $! openfortivpn itself, not a subshell around it
+  exec {output}< <(exec "$OPENFORTIVPN_BIN" -c "/etc/openfortivpn/$profile.conf" --saml-login 2>&1)
+  child=$!
+
+  # A SIGTERM that came before the start did not reach the new openfortivpn
+  if [[ -n "$terminated" ]]; then
+    kill -TERM "$child" 2>/dev/null
+  fi
+
+  # Every line as it is, a last line without a newline included
+  while IFS= read -r line <&"$output" || [[ -n "$line" ]]; do
+    printf '%s\n' "$line"
+    if [[ "$line" == *"$GIVE_UP_LINE"* ]]; then
+      gave_up=1
+    fi
+    if [[ "$line" == *"$TUNNEL_UP_LINE"* ]]; then
+      tunnel_up=1
+    fi
+  done
+  exec {output}<&-
+
+  # A trapped SIGTERM interrupts wait before openfortivpn is gone; the next wait returns its real status
+  while :; do
+    interrupted=""
+    wait "$child"
+    status=$?
+    if ((status <= 128)) || [[ -z "$interrupted" ]]; then
+      break
+    fi
+  done
+
+  if [[ -n "$gave_up" && -z "$tunnel_up" && -z "$terminated" ]]; then
+    continue
+  fi
+
+  # openfortivpn was killed by a signal: end the same way, so systemd sees what it would see without the
+  # wrapper. A main process ended by SIGTERM during a stop is a clean stop, an exit code 143 is a failure.
+  if ((status > 128)); then
+    trap - TERM
+    kill -s "$((status - 128))" "$$"
+  fi
+  exit "$status"
+done
