@@ -263,12 +263,12 @@ flag, a cookie mode.
 - Modify: `uninstall.sh`
 - Modify: `tests/fortivpn.test.sh`
 
-- [ ] write a test: the path in `ExecStart` of `system/saml.conf`, the path `install.sh` installs to and the path `uninstall.sh` removes are the same
-- [ ] write a test: `bash -n` passes for `install.sh`, `uninstall.sh`, `bin/fortivpn` and `system/openfortivpn-saml`
-- [ ] `system/saml.conf`: `ExecStart` through the wrapper, `NotifyAccess=all`, `SyslogIdentifier=openfortivpn`, the corrected comment
-- [ ] `install.sh`: add the wrapper to the list of required files; install it root-owned with mode 755 before the drop-in; update the header comment
-- [ ] `uninstall.sh`: remove the wrapper; update the header comment
-- [ ] run tests - must pass before task 8
+- [x] write a test: the path in `ExecStart` of `system/saml.conf`, the path `install.sh` installs to and the path `uninstall.sh` removes are the same
+- [x] write a test: `bash -n` passes for `install.sh`, `uninstall.sh`, `bin/fortivpn` and `system/openfortivpn-saml`
+- [x] `system/saml.conf`: `ExecStart` through the wrapper, `NotifyAccess=all`, `SyslogIdentifier=openfortivpn`, the corrected comment
+- [x] `install.sh`: add the wrapper to the list of required files; install it root-owned with mode 755 before the drop-in; update the header comment
+- [x] `uninstall.sh`: remove the wrapper; update the header comment
+- [x] run tests - must pass before task 8
 
 ### Task 8: Verify acceptance criteria
 

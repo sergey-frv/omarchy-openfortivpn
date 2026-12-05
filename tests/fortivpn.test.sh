@@ -795,6 +795,72 @@ test_wrapper_invalid_profile() {
 }
 
 # ────────────────────────────────────────────────────────────────────────────────
+#  Installing and removing the wrapper
+# ────────────────────────────────────────────────────────────────────────────────
+
+SAML_CONF="$ROOT/system/saml.conf"
+INSTALL="$ROOT/install.sh"
+UNINSTALL="$ROOT/uninstall.sh"
+
+# script_var <file> <name>: the value of the top-level assignment <name>=<value> in <file>
+script_var() {
+  sed -n "s/^$2=//p" "$1"
+}
+
+test_wrapper_paths_match() {
+  local exec_start installed removed
+  # The last non-empty ExecStart= of the drop-in, without the arguments
+  exec_start="$(sed -n 's/^ExecStart=\([^ ]\+\).*/\1/p' "$SAML_CONF" | tail -n 1)"
+  installed="$(script_var "$INSTALL" SAML_WRAPPER)"
+  removed="$(script_var "$UNINSTALL" SAML_WRAPPER)"
+
+  assert_eq "drop-in runs the wrapper" "/usr/local/lib/openfortivpn-saml" "$exec_start"
+  assert_contains "drop-in passes the profile to the wrapper" "ExecStart=$exec_start %i" "$(<"$SAML_CONF")"
+  assert_eq "install.sh installs the wrapper where the drop-in runs it" "$exec_start" "$installed"
+  assert_eq "uninstall.sh removes the wrapper the drop-in runs" "$exec_start" "$removed"
+  assert_contains "install.sh installs the wrapper root-owned, mode 755" \
+    'sudo install -D -m 755 -o root -g root "$PLUGIN_DIR/system/openfortivpn-saml" "$SAML_WRAPPER"' "$(<"$INSTALL")"
+  assert_contains "install.sh requires the wrapper" "system/openfortivpn-saml" \
+    "$(grep '^for f in ' "$INSTALL")"
+  assert_contains "uninstall.sh removes the wrapper" 'sudo rm -f "$SAML_WRAPPER"' "$(<"$UNINSTALL")"
+}
+
+test_wrapper_installed_before_dropin() {
+  local wrapper_line dropin_line
+  wrapper_line="$(grep -n 'system/openfortivpn-saml" "\$SAML_WRAPPER"' "$INSTALL" | cut -d: -f1)"
+  dropin_line="$(grep -n 'system/saml.conf" /etc/systemd' "$INSTALL" | cut -d: -f1)"
+  if [[ -n "$wrapper_line" && -n "$dropin_line" ]] && ((wrapper_line < dropin_line)); then
+    pass "install.sh installs the wrapper before the drop-in that runs it"
+  else
+    fail "install.sh installs the wrapper before the drop-in that runs it" \
+      "wrapper at line '$wrapper_line', drop-in at line '$dropin_line'"
+  fi
+}
+
+test_saml_conf_settings() {
+  local conf
+  conf="$(<"$SAML_CONF")"
+  assert_contains "drop-in accepts READY=1 from a child of the wrapper" $'\nNotifyAccess=all\n' "$conf"
+  assert_contains "drop-in keeps the journal tag of openfortivpn" $'\nSyslogIdentifier=openfortivpn\n' "$conf"
+  assert_contains "drop-in keeps Restart=no" $'\nRestart=no\n' "$conf"
+  assert_contains "drop-in keeps the 5 minutes" $'\nTimeoutStartSec=5min\n' "$conf"
+  assert_not_contains "drop-in no longer runs openfortivpn directly" "ExecStart=/usr/bin/openfortivpn" "$conf"
+}
+
+test_scripts_parse() {
+  local f out
+  for f in install.sh uninstall.sh bin/fortivpn system/openfortivpn-saml; do
+    out="$(bash -n "$ROOT/$f" 2>&1)"
+    assert_eq "bash -n $f" "" "$out"
+  done
+}
+
+test_wrapper_mode() {
+  assert_eq "system/openfortivpn-saml is executable in git" 100755 \
+    "$(git -C "$ROOT" ls-files -s system/openfortivpn-saml | cut -d' ' -f1)"
+}
+
+# ────────────────────────────────────────────────────────────────────────────────
 
 test_source_guard
 test_help
@@ -836,6 +902,11 @@ test_wrapper_term_then_give_up
 test_wrapper_term_during_wait
 test_wrapper_openfortivpn_killed
 test_wrapper_invalid_profile
+test_wrapper_paths_match
+test_wrapper_installed_before_dropin
+test_saml_conf_settings
+test_scripts_parse
+test_wrapper_mode
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 ((failed == 0))
