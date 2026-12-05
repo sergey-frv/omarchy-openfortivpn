@@ -284,13 +284,13 @@ flag, a cookie mode.
 **Files:**
 - Modify: `README.md`
 
-- [ ] README, Install: the wrapper among the steps of `install.sh`; after `omarchy plugin update`, one rerun of `install.sh` installs it
-- [ ] README, Use: `fortivpn up` and `toggle` on a terminal open the browser, copy the URL and accept the pasted redirect
-- [ ] README: replace "Login over SSH" with a section on logging in from another device: the paste first, the port forward as the alternative, the 5 minutes; a redirect the gateway rejects ends the attempt
-- [ ] README, same section: an attempt started from the widget or the key takes the paste through `fortivpn up` on a terminal, which attaches to it; `fortivpn toggle` would disconnect it instead
-- [ ] README, Uninstall and Development: the wrapper in the list of removed files; `bash tests/fortivpn.test.sh`
-- [ ] no CLAUDE.md in the repository: nothing to update there
-- [ ] move this plan to `docs/plans/completed/`
+- [x] README, Install: the wrapper among the steps of `install.sh`; after `omarchy plugin update`, one rerun of `install.sh` installs it
+- [x] README, Use: `fortivpn up` and `toggle` on a terminal open the browser, copy the URL and accept the pasted redirect
+- [x] README: replace "Login over SSH" with a section on logging in from another device: the paste first, the port forward as the alternative, the 5 minutes; a redirect the gateway rejects ends the attempt
+- [x] README, same section: an attempt started from the widget or the key takes the paste through `fortivpn up` on a terminal, which attaches to it; `fortivpn toggle` would disconnect it instead
+- [x] README, Uninstall and Development: the wrapper in the list of removed files; `bash tests/fortivpn.test.sh`
+- [x] no CLAUDE.md in the repository: nothing to update there
+- [x] move this plan to `docs/plans/completed/` (left in place - the harness moves the plan after all phases finish)
 
 ## Post-Completion
 
