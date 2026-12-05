@@ -228,14 +228,14 @@ flag, a cookie mode.
 - Modify: `tests/fortivpn.test.sh`
 - Modify: `bin/fortivpn`
 
-- [ ] write tests for `handle_paste` with a stubbed `deliver_saml_id`: valid redirect → delivered, returns 0; invalid line → the message, no delivery, returns 1; empty line → silent, returns 1; delivery failed → the "not listening" message, returns 1
-- [ ] write tests for `follow_invocation` with `INTERACTIVE=1`, stdin from a pipe, a stubbed `journalctl` that prints the `Authenticate at '…'` line, a stubbed `unit_property` (`activating` a few times, then `active`) and a stubbed `deliver_saml_id`: a valid paste is delivered once and a second line is not read; an invalid paste leaves the loop running to `Tunnel is up`; end of input stops the reading and the loop still returns 0; a last line without a newline is delivered
-- [ ] write a test: `show_saml_url` prints the paste instruction only when `INTERACTIVE`
-- [ ] add `handle_paste` to `bin/fortivpn`; print the paste instruction in `show_saml_url`
-- [ ] read stdin in `follow_invocation` as described in Technical Details
-- [ ] update `usage` in `bin/fortivpn`
-- [ ] write a test: the usage text names the paste and no longer says that the URL is printed only over SSH
-- [ ] run tests - must pass before task 6
+- [x] write tests for `handle_paste` with a stubbed `deliver_saml_id`: valid redirect → delivered, returns 0; invalid line → the message, no delivery, returns 1; empty line → silent, returns 1; delivery failed → the "not listening" message, returns 1
+- [x] write tests for `follow_invocation` with `INTERACTIVE=1`, stdin from a pipe, a stubbed `journalctl` that prints the `Authenticate at '…'` line, a stubbed `unit_property` (`activating` a few times, then `active`) and a stubbed `deliver_saml_id`: a valid paste is delivered once and a second line is not read; an invalid paste leaves the loop running to `Tunnel is up`; end of input stops the reading and the loop still returns 0; a last line without a newline is delivered
+- [x] write a test: `show_saml_url` prints the paste instruction only when `INTERACTIVE`
+- [x] add `handle_paste` to `bin/fortivpn`; print the paste instruction in `show_saml_url`
+- [x] read stdin in `follow_invocation` as described in Technical Details
+- [x] update `usage` in `bin/fortivpn`
+- [x] write a test: the usage text names the paste and no longer says that the URL is printed only over SSH
+- [x] run tests - must pass before task 6
 
 ### Task 6: Wrapper that restarts the SAML listener
 

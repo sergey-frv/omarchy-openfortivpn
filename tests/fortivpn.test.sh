@@ -370,6 +370,160 @@ test_show_saml_url_ignores_ssh() {
 }
 
 # ────────────────────────────────────────────────────────────────────────────────
+#  Reading the paste while waiting for the tunnel
+# ────────────────────────────────────────────────────────────────────────────────
+
+REDIRECT="http://127.0.0.1:8020/?id=abc123"
+PASTE_INSTRUCTION="paste that address here and press Enter"
+
+# Stub of deliver_saml_id for the child: records the id and exits with DELIVER_RC (default 0)
+PASTE_STUBS='
+deliver_saml_id() { printf "deliver %s\n" "$*" >>"$CASE_DIR/calls"; return "${DELIVER_RC:-0}"; }
+'
+
+test_handle_paste_delivered() {
+  run_case "$PASTE_STUBS"'
+    handle_paste " '"$REDIRECT"' "'
+  assert_eq "paste of a redirect: returns 0" 0 "$STATUS"
+  assert_eq "paste of a redirect: delivers the id" "deliver abc123" "$CALLS"
+  assert_contains "paste of a redirect: says the login is handed over" "handed to openfortivpn" "$OUT"
+}
+
+test_handle_paste_invalid() {
+  run_case "$PASTE_STUBS"'
+    handle_paste "'"$LOGIN_URL"'"'
+  assert_eq "paste of another URL: returns 1" 1 "$STATUS"
+  assert_eq "paste of another URL: no delivery" "" "$CALLS"
+  assert_eq "paste of another URL: explains the expected line" \
+    "Not a redirect URL: expected http://127.0.0.1:8020/?id=…" "$OUT"
+}
+
+test_handle_paste_empty() {
+  run_case "$PASTE_STUBS"'
+    handle_paste ""'
+  assert_eq "paste of an empty line: returns 1" 1 "$STATUS"
+  assert_eq "paste of an empty line: silent" "" "$OUT"
+  assert_eq "paste of an empty line: no delivery" "" "$CALLS"
+
+  run_case "$PASTE_STUBS"'
+    handle_paste "  "'
+  assert_eq "paste of whitespace: returns 1" 1 "$STATUS"
+  assert_eq "paste of whitespace: silent" "" "$OUT"
+}
+
+test_handle_paste_not_listening() {
+  run_case "$PASTE_STUBS"'
+    DELIVER_RC=1
+    handle_paste "'"$REDIRECT"'"'
+  assert_eq "paste when openfortivpn does not listen: returns 1" 1 "$STATUS"
+  assert_eq "paste when openfortivpn does not listen: tried to deliver" "deliver abc123" "$CALLS"
+  assert_contains "paste when openfortivpn does not listen: says so" "openfortivpn is not listening" "$OUT"
+  assert_contains "paste when openfortivpn does not listen: asks to paste again" "paste the redirect again" "$OUT"
+}
+
+test_show_saml_url_paste_instruction() {
+  run_case "$BROWSER_STUBS"'
+    INTERACTIVE=1
+    show_saml_url "'"$LOGIN_URL"'"'
+  assert_contains "show on a terminal: prints the paste instruction" "$PASTE_INSTRUCTION" "$OUT"
+
+  run_case "$BROWSER_STUBS"'
+    show_saml_url "'"$LOGIN_URL"'"'
+  assert_not_contains "show detached: no paste instruction" "$PASTE_INSTRUCTION" "$OUT"
+}
+
+# Stubs for follow_invocation in the child, on top of the browser and delivery stubs:
+# journalctl prints the line of the SAML URL and ends; unit_property reports ActiveState `activating`
+# ACTIVATING_PASSES times (default 5), then `active`; sleep returns at once; handle_paste records each line
+# it gets and runs the real one. The body ends with the rest of stdin, after `rest:`
+FOLLOW_STUBS="$BROWSER_STUBS$PASTE_STUBS"'
+journalctl() { printf "%s\n" "Authenticate at '"'$LOGIN_URL'"'"; }
+unit_property() {
+  local n
+  [[ "$2" == ActiveState ]] || return 0
+  n=$(($(cat "$CASE_DIR/state-count" 2>/dev/null || echo 0) + 1))
+  echo "$n" >"$CASE_DIR/state-count"
+  if ((n <= ${ACTIVATING_PASSES:-5})); then echo activating; else echo active; fi
+}
+sleep() { :; }
+eval "real_$(declare -f handle_paste)"
+handle_paste() { printf "handle_paste %s\n" "$1" >>"$CASE_DIR/calls"; real_handle_paste "$@"; }
+INTERACTIVE=1
+'
+
+# follow_case <stdin text>: runs follow_invocation with the stubs, stdin from a pipe that gives <stdin text>
+follow_case() {
+  run_case "$FOLLOW_STUBS"'
+    follow_invocation openfortivpn@work.service inv-1
+    echo "returned $?"
+    printf "rest: %s\n" "$(cat)"' <(printf '%s' "$1")
+}
+
+test_follow_invocation_paste_delivered() {
+  follow_case "$REDIRECT"$'\nsecond line\n'
+  assert_eq "follow with a pasted redirect: returns 0" 0 "$STATUS"
+  assert_contains "follow with a pasted redirect: loop returns 0" "returned 0" "$OUT"
+  assert_contains "follow with a pasted redirect: shows the URL" "$LOGIN_URL" "$OUT"
+  assert_eq "follow with a pasted redirect: delivered once" "deliver abc123" "$(grep '^deliver' <<<"$CALLS")"
+  assert_eq "follow with a pasted redirect: only the first line handled" "handle_paste $REDIRECT" \
+    "$(grep '^handle_paste' <<<"$CALLS")"
+  assert_contains "follow with a pasted redirect: the second line is not read" "rest: second line" "$OUT"
+  assert_contains "follow with a pasted redirect: waits for the tunnel" "Tunnel is up" "$OUT"
+}
+
+test_follow_invocation_paste_invalid() {
+  follow_case $'garbage\n'
+  assert_eq "follow with an invalid paste: returns 0" 0 "$STATUS"
+  assert_contains "follow with an invalid paste: explains" "Not a redirect URL" "$OUT"
+  assert_eq "follow with an invalid paste: no delivery" 0 "$(count_lines deliver "$CALLS")"
+  assert_contains "follow with an invalid paste: runs to the tunnel" "Tunnel is up" "$OUT"
+  assert_contains "follow with an invalid paste: loop returns 0" "returned 0" "$OUT"
+}
+
+test_follow_invocation_paste_after_invalid() {
+  follow_case $'garbage\n'"$REDIRECT"$'\n'
+  assert_eq "follow with a paste after an invalid one: delivered once" "deliver abc123" \
+    "$(grep '^deliver' <<<"$CALLS")"
+  assert_contains "follow with a paste after an invalid one: runs to the tunnel" "Tunnel is up" "$OUT"
+}
+
+test_follow_invocation_end_of_input() {
+  follow_case ""
+  assert_eq "follow at end of input: returns 0" 0 "$STATUS"
+  assert_contains "follow at end of input: loop returns 0" "returned 0" "$OUT"
+  assert_contains "follow at end of input: runs to the tunnel" "Tunnel is up" "$OUT"
+  assert_eq "follow at end of input: stops reading after the end" 1 "$(count_lines handle_paste "$CALLS")"
+  assert_eq "follow at end of input: no delivery" 0 "$(count_lines deliver "$CALLS")"
+}
+
+test_follow_invocation_last_line_without_newline() {
+  follow_case "$REDIRECT"
+  assert_eq "follow with a last line without a newline: delivered" "deliver abc123" \
+    "$(grep '^deliver' <<<"$CALLS")"
+  assert_contains "follow with a last line without a newline: loop returns 0" "returned 0" "$OUT"
+  assert_eq "follow with a last line without a newline: read once" 1 "$(count_lines handle_paste "$CALLS")"
+}
+
+test_follow_invocation_detached() {
+  run_case "$FOLLOW_STUBS"'
+    INTERACTIVE=""
+    follow_invocation openfortivpn@work.service inv-1
+    echo "returned $?"
+    printf "rest: %s\n" "$(cat)"' <(printf '%s\n' "$REDIRECT")
+  assert_contains "follow detached: loop returns 0" "returned 0" "$OUT"
+  assert_eq "follow detached: stdin is not read" 0 "$(count_lines handle_paste "$CALLS")"
+  assert_contains "follow detached: stdin left as it is" "rest: $REDIRECT" "$OUT"
+}
+
+test_usage_names_the_paste() {
+  local out
+  out="$("$FORTIVPN" --help 2>&1 </dev/null)"
+  assert_contains "usage names the paste" "paste the address its browser ends on" "$out"
+  assert_not_contains "usage no longer says the URL is printed only over SSH" "Over SSH" "$out"
+  assert_contains "usage keeps the port forward as the alternative" "ssh -L 8020:127.0.0.1:8020" "$out"
+}
+
+# ────────────────────────────────────────────────────────────────────────────────
 
 test_source_guard
 test_help
@@ -391,6 +545,18 @@ test_show_saml_url_interactive
 test_show_saml_url_detached
 test_show_saml_url_no_session
 test_show_saml_url_ignores_ssh
+test_handle_paste_delivered
+test_handle_paste_invalid
+test_handle_paste_empty
+test_handle_paste_not_listening
+test_show_saml_url_paste_instruction
+test_follow_invocation_paste_delivered
+test_follow_invocation_paste_invalid
+test_follow_invocation_paste_after_invalid
+test_follow_invocation_end_of_input
+test_follow_invocation_last_line_without_newline
+test_follow_invocation_detached
+test_usage_names_the_paste
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 ((failed == 0))

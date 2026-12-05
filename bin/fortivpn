@@ -249,7 +249,26 @@ show_saml_url() {
   if [[ -n "$INTERACTIVE" ]]; then
     copy_saml_url "$url"
     info "The URL is copied to the clipboard (of a remote terminal when it supports OSC 52)"
+    info "After a login on another device its browser fails to open http://127.0.0.1:$SAML_PORT/?id=…;" \
+      "paste that address here and press Enter"
   fi
+}
+
+# Hands the id of a pasted redirect to openfortivpn. Returns 0 only when it was delivered: an empty line is
+# skipped silently, any other line or a failed delivery prints why
+handle_paste() {
+  local line="$1" id
+
+  [[ ! "$line" =~ ^[[:space:]]*$ ]] || return 1
+  if ! id="$(saml_redirect_id "$line")"; then
+    printf 'Not a redirect URL: expected http://127.0.0.1:%s/?id=…\n' "$SAML_PORT" >&2
+    return 1
+  fi
+  if ! deliver_saml_id "$id"; then
+    printf 'openfortivpn is not listening on 127.0.0.1:%s; paste the redirect again\n' "$SAML_PORT" >&2
+    return 1
+  fi
+  info "The login is handed to openfortivpn; waiting for the tunnel"
 }
 
 # ────────────────────────────────────────────────────────────────────────────────
@@ -299,9 +318,10 @@ wait_for_new_invocation() {
   return 1
 }
 
-# Follows the journal of the invocation: opens the SAML URL, returns when the unit is up or gone
+# Follows the journal of the invocation: opens the SAML URL, returns when the unit is up or gone.
+# On a terminal, once the URL is shown, also takes a pasted redirect from stdin until one is delivered
 follow_invocation() {
-  local unit="$1" invocation="$2" fd pid line rc state url_shown=""
+  local unit="$1" invocation="$2" fd pid line rc state url_shown="" read_paste="" paste
 
   exec {fd}< <(journalctl --no-pager -q -o cat -f -n all "_SYSTEMD_INVOCATION_ID=$invocation" 2>/dev/null)
   pid=$!
@@ -317,10 +337,21 @@ follow_invocation() {
         url_shown=1
         info "SAML authentication required!"
         show_saml_url "${BASH_REMATCH[1]}"
+        [[ -z "$INTERACTIVE" ]] || read_paste=1
       fi
     elif ((rc <= 128)); then
       # journalctl is gone: keep watching the unit state only
       sleep 1
+    fi
+
+    # `read -t 0` also succeeds at end of input, and a last line without a newline makes `read` fail with the
+    # line read: handle whatever was read, stop reading when `read` fails
+    if [[ -n "$read_paste" ]] && read -t 0; then
+      paste=""
+      IFS= read -r paste || read_paste=""
+      if handle_paste "$paste"; then
+        read_paste=""
+      fi
     fi
 
     state="$(unit_property "$unit" ActiveState)"
@@ -527,8 +558,11 @@ Commands:
   log [profile]       Show the journal of the profile, or of the current or last tunnel
   -h, --help          Show this help
 
-Over SSH the SAML URL is printed and copied to the local clipboard (OSC 52);
-forward port $SAML_PORT: ssh -L $SAML_PORT:127.0.0.1:$SAML_PORT <this host>
+On a terminal \`up\` and \`toggle\` open the browser, print the SAML URL and copy it, also
+to the clipboard of a remote terminal (OSC 52). To log in on another device, open the URL
+there and paste the address its browser ends on (http://127.0.0.1:$SAML_PORT/?id=…) while
+\`up\` waits. Alternatively forward port $SAML_PORT from that device:
+ssh -L $SAML_PORT:127.0.0.1:$SAML_PORT <this host>
 EOF
 }
 
