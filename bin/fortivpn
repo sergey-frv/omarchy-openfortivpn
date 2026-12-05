@@ -494,6 +494,9 @@ EOF
 #  CLI
 # ────────────────────────────────────────────────────────────────────────────────
 
+# Sourced by the tests: functions only, no command
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
+
 command="${1:-}"
 (($# == 0)) || shift
 

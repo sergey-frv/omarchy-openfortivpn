@@ -179,12 +179,12 @@ flag, a cookie mode.
 - Create: `tests/fortivpn.test.sh`
 - Modify: `bin/fortivpn`
 
-- [ ] create branch `saml-redirect-paste` from `main`
-- [ ] create `tests/fortivpn.test.sh`: the assertion helper, a failure counter, a non-zero exit on failure, and the helper that runs one case in a child `bash -c` with the fixed environment of the Testing Strategy
-- [ ] write a test: `bash -c 'source bin/fortivpn; declare -F list_profiles'` prints the function name, nothing else, and exits 0 (without the guard the child prints the usage and exits 1)
-- [ ] write a test: `bin/fortivpn --help`, run directly and through a symlink in a temp dir, prints the usage and exits 0
-- [ ] add the source guard before the CLI dispatch in `bin/fortivpn`
-- [ ] run `bash tests/fortivpn.test.sh` and `node --test tests/` - must pass before task 2
+- [x] create branch `saml-redirect-paste` from `main`
+- [x] create `tests/fortivpn.test.sh`: the assertion helper, a failure counter, a non-zero exit on failure, and the helper that runs one case in a child `bash -c` with the fixed environment of the Testing Strategy
+- [x] write a test: `bash -c 'source bin/fortivpn; declare -F list_profiles'` prints the function name, nothing else, and exits 0 (without the guard the child prints the usage and exits 1)
+- [x] write a test: `bin/fortivpn --help`, run directly and through a symlink in a temp dir, prints the usage and exits 0
+- [x] add the source guard before the CLI dispatch in `bin/fortivpn`
+- [x] run `bash tests/fortivpn.test.sh` and `node --test tests/` - must pass before task 2
 
 ### Task 2: Parse the pasted redirect
 
