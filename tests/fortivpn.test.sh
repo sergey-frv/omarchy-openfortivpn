@@ -167,11 +167,91 @@ test_saml_redirect_id_rejects() {
 }
 
 # ────────────────────────────────────────────────────────────────────────────────
+#  Delivering the id to openfortivpn
+# ────────────────────────────────────────────────────────────────────────────────
+
+# Stubs of curl and sleep for the child. curl records its arguments and stdin, counts its calls in
+# $CASE_DIR/curl-count and exits with the status the list CURL_RESULTS gives for that call (the last one repeats).
+# sleep only records its argument.
+DELIVER_STUBS='
+curl() {
+  local n results
+  n=$(($(cat "$CASE_DIR/curl-count" 2>/dev/null || echo 0) + 1))
+  echo "$n" >"$CASE_DIR/curl-count"
+  printf "curl %s\n" "$*" >>"$CASE_DIR/calls"
+  cat >>"$CASE_DIR/curl-stdin"
+  read -ra results <<<"${CURL_RESULTS:-0}"
+  ((n <= ${#results[@]})) || n=${#results[@]}
+  return "${results[n - 1]}"
+}
+sleep() { printf "sleep %s\n" "$*" >>"$CASE_DIR/calls"; }
+'
+
+# count_lines <prefix> <text>: the number of lines of <text> that start with <prefix>
+count_lines() {
+  grep -c "^$1" <<<"$2"
+}
+
+test_deliver_saml_id_request() {
+  local stdin
+  run_case "$DELIVER_STUBS"'
+    deliver_saml_id ab-12-CD'
+  stdin="$(cat "$CASE_DIR/curl-stdin" 2>/dev/null)"
+  assert_eq "deliver: returns 0 when openfortivpn answered" 0 "$STATUS"
+  assert_eq "deliver: curl is called once" 1 "$(count_lines curl "$CALLS")"
+  assert_contains "deliver: the URL arrives on curl's stdin" "http://127.0.0.1:8020/?id=ab-12-CD" "$stdin"
+  assert_not_contains "deliver: the id is not among curl's arguments" "ab-12-CD" "$CALLS"
+  assert_contains "deliver: curl reads its config from stdin" "--config -" "$CALLS"
+  assert_contains "deliver: curl bypasses any proxy" "--noproxy *" "$CALLS"
+  assert_eq "deliver: prints nothing" "" "$OUT"
+}
+
+test_deliver_saml_id_retries() {
+  run_case "$DELIVER_STUBS"'
+    CURL_RESULTS="7 7 0"
+    deliver_saml_id abc123'
+  assert_eq "deliver after two refusals: returns 0" 0 "$STATUS"
+  assert_eq "deliver after two refusals: curl is called three times" 3 "$(count_lines curl "$CALLS")"
+  assert_eq "deliver after two refusals: waits 0.5 s between the calls" $'sleep 0.5\nsleep 0.5' \
+    "$(grep '^sleep' <<<"$CALLS")"
+  assert_eq "deliver after two refusals: prints nothing" "" "$OUT"
+}
+
+test_deliver_saml_id_refused() {
+  run_case "$DELIVER_STUBS"'
+    CURL_RESULTS="7"
+    deliver_saml_id abc123'
+  assert_eq "deliver to a closed port: returns 1" 1 "$STATUS"
+  assert_eq "deliver to a closed port: gives up after 10 calls, about 5 s" 10 "$(count_lines curl "$CALLS")"
+  assert_eq "deliver to a closed port: no wait after the last call" 9 "$(count_lines sleep "$CALLS")"
+}
+
+test_deliver_saml_id_other_error() {
+  run_case "$DELIVER_STUBS"'
+    CURL_RESULTS="28"
+    deliver_saml_id abc123'
+  assert_eq "deliver on another curl error: returns 1" 1 "$STATUS"
+  assert_eq "deliver on another curl error: no retry" 1 "$(count_lines curl "$CALLS")"
+}
+
+test_deliver_saml_id_invalid() {
+  run_case "$DELIVER_STUBS"'
+    deliver_saml_id "abc\" -H x"'
+  assert_eq "deliver of an invalid id: returns 1" 1 "$STATUS"
+  assert_eq "deliver of an invalid id: curl is not called" "" "$CALLS"
+}
+
+# ────────────────────────────────────────────────────────────────────────────────
 
 test_source_guard
 test_help
 test_saml_redirect_id_accepts
 test_saml_redirect_id_rejects
+test_deliver_saml_id_request
+test_deliver_saml_id_retries
+test_deliver_saml_id_refused
+test_deliver_saml_id_other_error
+test_deliver_saml_id_invalid
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 ((failed == 0))

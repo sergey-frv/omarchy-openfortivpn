@@ -197,6 +197,33 @@ saml_redirect_id() {
   printf '%s\n' "${BASH_REMATCH[3]}"
 }
 
+# Sends the id to the SAML listener of openfortivpn as the browser would: GET /?id=<id>.
+# The URL goes to curl as config on stdin: the id is a bearer token for the gateway, so it stays off the
+# command line and away from any proxy. A refused connection is retried every 0.5 s for about 5 s.
+# Returns 0 when openfortivpn answered; prints curl's error for any failure but a refused connection
+deliver_saml_id() {
+  local id="$1" err rc try tries=10
+  [[ "$id" =~ ^[A-Za-z0-9-]+$ ]] || return 1
+
+  for ((try = 1; ; try++)); do
+    rc=0
+    err="$(printf 'url = "http://127.0.0.1:%s/?id=%s"\n' "$SAML_PORT" "$id" |
+      curl -fsS -o /dev/null --max-time 5 --noproxy '*' --config - 2>&1)" || rc=$?
+    if ((rc == 0)); then
+      return 0
+    fi
+    # 7: connection refused, the listener is not up (yet)
+    if ((rc != 7)); then
+      [[ -z "$err" ]] || printf '%s\n' "$err" >&2
+      return 1
+    fi
+    if ((try >= tries)); then
+      return 1
+    fi
+    sleep 0.5
+  done
+}
+
 # Over SSH the URL is shown for the browser of the connected device, locally the browser opens it
 show_saml_url() {
   local url="$1"

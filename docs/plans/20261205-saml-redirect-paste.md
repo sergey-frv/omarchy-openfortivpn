@@ -203,11 +203,11 @@ flag, a cookie mode.
 - Modify: `tests/fortivpn.test.sh`
 - Modify: `bin/fortivpn`
 
-- [ ] write a test with a stubbed `curl`: the URL `http://127.0.0.1:8020/?id=<id>` arrives on stdin, the id is not among the arguments, and `--noproxy '*'` is
-- [ ] write a test: `curl` refuses twice (exit 7), then succeeds → `deliver_saml_id` returns 0 after three calls
-- [ ] write a test: `curl` always refuses → returns 1 after the retry limit; `sleep` is stubbed so the test does not wait
-- [ ] add `deliver_saml_id` to `bin/fortivpn`
-- [ ] run tests - must pass before task 4
+- [x] write a test with a stubbed `curl`: the URL `http://127.0.0.1:8020/?id=<id>` arrives on stdin, the id is not among the arguments, and `--noproxy '*'` is
+- [x] write a test: `curl` refuses twice (exit 7), then succeeds → `deliver_saml_id` returns 0 after three calls
+- [x] write a test: `curl` always refuses → returns 1 after the retry limit; `sleep` is stubbed so the test does not wait
+- [x] add `deliver_saml_id` to `bin/fortivpn`
+- [x] run tests - must pass before task 4
 
 ### Task 4: Open the browser and copy the URL without session detection
 
