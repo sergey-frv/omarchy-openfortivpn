@@ -115,9 +115,63 @@ test_help() {
 }
 
 # ────────────────────────────────────────────────────────────────────────────────
+#  Parsing the pasted redirect
+# ────────────────────────────────────────────────────────────────────────────────
+
+# assert_redirect_id <name> <line> <expected id>
+assert_redirect_id() {
+  run_case "saml_redirect_id $(printf '%q' "$2")"
+  assert_eq "$1: prints the id" "$3" "$OUT"
+  assert_eq "$1: returns 0" 0 "$STATUS"
+}
+
+# assert_not_redirect <name> <line>
+assert_not_redirect() {
+  run_case "saml_redirect_id $(printf '%q' "$2")"
+  assert_eq "$1: prints nothing" "" "$OUT"
+  assert_eq "$1: returns 1" 1 "$STATUS"
+}
+
+test_saml_redirect_id_accepts() {
+  local long_id
+  long_id="$(printf 'a%.0s' {1..1023})"
+
+  assert_redirect_id "full URL" "http://127.0.0.1:8020/?id=abc123XYZ" "abc123XYZ"
+  assert_redirect_id "localhost" "http://localhost:8020/?id=abc123" "abc123"
+  assert_redirect_id "no scheme" "127.0.0.1:8020/?id=abc123" "abc123"
+  assert_redirect_id "no scheme, localhost" "localhost:8020/?id=abc123" "abc123"
+  assert_redirect_id "surrounding whitespace" $'  \thttp://127.0.0.1:8020/?id=abc123 \r' "abc123"
+  assert_redirect_id "parameters after the id" "http://127.0.0.1:8020/?id=abc123&foo=bar&x=1" "abc123"
+  assert_redirect_id "id with -" "http://127.0.0.1:8020/?id=ab-12-CD" "ab-12-CD"
+  assert_redirect_id "id of 1023 characters" "http://127.0.0.1:8020/?id=$long_id" "$long_id"
+}
+
+test_saml_redirect_id_rejects() {
+  local too_long_id
+  too_long_id="$(printf 'a%.0s' {1..1024})"
+
+  assert_not_redirect "other host" "http://10.0.0.1:8020/?id=abc123"
+  assert_not_redirect "other port" "http://127.0.0.1:8021/?id=abc123"
+  assert_not_redirect "https" "https://127.0.0.1:8020/?id=abc123"
+  assert_not_redirect "other path" "http://127.0.0.1:8020/login?id=abc123"
+  assert_not_redirect "no path" "http://127.0.0.1:8020?id=abc123"
+  assert_not_redirect "empty id" "http://127.0.0.1:8020/?id="
+  assert_not_redirect "empty id before parameters" "http://127.0.0.1:8020/?id=&foo=bar"
+  assert_not_redirect "_ in the id" "http://127.0.0.1:8020/?id=abc_123"
+  assert_not_redirect "% in the id" "http://127.0.0.1:8020/?id=abc%20123"
+  assert_not_redirect "id of 1024 characters" "http://127.0.0.1:8020/?id=$too_long_id"
+  assert_not_redirect "login URL of the gateway" "https://vpn.example.com:443/remote/saml/start?redirect=1"
+  assert_not_redirect "text around the URL" "see http://127.0.0.1:8020/?id=abc123"
+  assert_not_redirect "empty line" ""
+  assert_not_redirect "whitespace only" "   "
+}
+
+# ────────────────────────────────────────────────────────────────────────────────
 
 test_source_guard
 test_help
+test_saml_redirect_id_accepts
+test_saml_redirect_id_rejects
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 ((failed == 0))

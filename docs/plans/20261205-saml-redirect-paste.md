@@ -192,10 +192,10 @@ flag, a cookie mode.
 - Modify: `tests/fortivpn.test.sh`
 - Modify: `bin/fortivpn`
 
-- [ ] write tests for accepted lines: full URL, `localhost`, no scheme, surrounding whitespace, parameters after the id, an id with `-`
-- [ ] write tests for rejected lines: other host, other port, `https://`, other path, empty id, `_` or `%` in the id, an id of 1024 characters, the login URL of the gateway, an empty line
-- [ ] add `saml_redirect_id` to `bin/fortivpn`, built on `SAML_PORT`
-- [ ] run tests - must pass before task 3
+- [x] write tests for accepted lines: full URL, `localhost`, no scheme, surrounding whitespace, parameters after the id, an id with `-`
+- [x] write tests for rejected lines: other host, other port, `https://`, other path, empty id, `_` or `%` in the id, an id of 1024 characters, the login URL of the gateway, an empty line
+- [x] add `saml_redirect_id` to `bin/fortivpn`, built on `SAML_PORT`
+- [x] run tests - must pass before task 3
 
 ### Task 3: Deliver the id to openfortivpn
 

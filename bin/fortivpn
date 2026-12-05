@@ -12,6 +12,8 @@ PROFILE_RE='^[A-Za-z0-9_-]+$'
 # The profile of the last `up`, for `up --last` and `toggle`
 LAST_PROFILE_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/fortivpn/last-profile"
 SAML_URL_RE="Authenticate at '(https?://[^']+)'"
+# The redirect that ends the SAML login, as pasted: [http://](127.0.0.1|localhost):8020/?id=<id>[&…]
+SAML_REDIRECT_RE='^[[:space:]]*(http://)?(127\.0\.0\.1|localhost):'"$SAML_PORT"'/\?id=([A-Za-z0-9-]+)(&[^[:space:]]*)?[[:space:]]*$'
 
 # Prompts only on a terminal: the shell plugin runs us detached
 INTERACTIVE=""
@@ -185,6 +187,14 @@ require_profile() {
 # OSC 52: the terminal of the connected device puts the text into its clipboard
 copy_to_terminal_clipboard() {
   printf '\e]52;c;%s\a' "$(printf '%s' "$1" | base64 -w0)" 2>/dev/null >/dev/tty || true
+}
+
+# The id of a pasted redirect; returns 1 for any other line.
+# openfortivpn accepts an id of alphanumerics and '-', shorter than 1024 characters
+saml_redirect_id() {
+  [[ "$1" =~ $SAML_REDIRECT_RE ]] || return 1
+  ((${#BASH_REMATCH[3]} < 1024)) || return 1
+  printf '%s\n' "${BASH_REMATCH[3]}"
 }
 
 # Over SSH the URL is shown for the browser of the connected device, locally the browser opens it
