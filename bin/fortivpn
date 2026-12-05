@@ -51,24 +51,6 @@ error() {
   exit 1
 }
 
-# Bordered box on a terminal, plain lines otherwise
-box() {
-  local color="$1"
-  shift
-  if [[ -t 1 ]] && has_gum; then
-    gum style \
-      --foreground "$color" \
-      --border-foreground "$color" \
-      --border normal \
-      --width 60 \
-      --margin "0 2" \
-      --padding "0 1" \
-      "$@"
-  else
-    printf '%s\n' "$@"
-  fi
-}
-
 # ────────────────────────────────────────────────────────────────────────────────
 #  Profiles and units
 # ────────────────────────────────────────────────────────────────────────────────
@@ -224,26 +206,49 @@ deliver_saml_id() {
   done
 }
 
-# Over SSH the URL is shown for the browser of the connected device, locally the browser opens it
+# Opens the URL in the browser of this host's graphical session; returns 1 when there is none.
+# Without WAYLAND_DISPLAY (an SSH session) the browser starts through the user manager, which has the
+# session's variables and a PATH with the launcher
+open_saml_browser() {
+  local url="$1"
+
+  if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+    omarchy-launch-browser "$url" </dev/null &>/dev/null
+  elif systemctl --user is-active --quiet graphical-session.target 2>/dev/null; then
+    # shellcheck disable=SC2016 # $1 is expanded by the shell inside the unit
+    systemd-run --user --quiet --collect /bin/sh -c 'exec omarchy-launch-browser "$1"' sh "$url" \
+      </dev/null &>/dev/null
+  else
+    return 1
+  fi
+}
+
+# Copies the URL to the Wayland clipboard of this host and, through OSC 52, to the clipboard of the
+# terminal's device. Never fails: the URL is printed anyway
+copy_saml_url() {
+  local url="$1"
+
+  if [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v wl-copy &>/dev/null; then
+    wl-copy -- "$url" </dev/null &>/dev/null || true
+  fi
+  copy_to_terminal_clipboard "$url"
+  return 0
+}
+
+# Opens the browser and prints the URL for a browser on any device. Copies it only on a terminal:
+# a connect from the widget or the key must not overwrite the clipboard
 show_saml_url() {
   local url="$1"
 
-  if [[ -n "${SSH_CONNECTION:-}" ]]; then
-    copy_to_terminal_clipboard "$url"
-    box 214 \
-      "Open the URL below in the browser of the device you connect from." \
-      "The URL is in that device's clipboard when its terminal supports OSC 52." \
-      "" \
-      "The login ends with a redirect to 127.0.0.1:$SAML_PORT." \
-      "It reaches this host through the SSH port forward:" \
-      "ssh -L $SAML_PORT:127.0.0.1:$SAML_PORT <this host>"
-    echo
-    echo "$url"
-    echo
+  if open_saml_browser "$url"; then
+    info "Opened the login in the browser; to log in on another device, open:"
   else
-    info "Opening browser → $url"
-    omarchy-launch-browser "$url" </dev/null &>/dev/null ||
-      info "Could not open browser automatically. Please visit: $url"
+    info "No browser on this host; open the login in a browser on any device:"
+  fi
+  printf '%s\n' "$url"
+  if [[ -n "$INTERACTIVE" ]]; then
+    copy_saml_url "$url"
+    info "The URL is copied to the clipboard (of a remote terminal when it supports OSC 52)"
   fi
 }
 

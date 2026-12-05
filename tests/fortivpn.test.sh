@@ -242,6 +242,134 @@ test_deliver_saml_id_invalid() {
 }
 
 # ────────────────────────────────────────────────────────────────────────────────
+#  Opening the browser and copying the URL
+# ────────────────────────────────────────────────────────────────────────────────
+
+LOGIN_URL="https://vpn.example.com/remote/saml/start?redirect=1"
+
+# Stubs of the browser launchers and the clipboard for the child; each records its call.
+# systemctl exits with GRAPHICAL_SESSION_RC (default 1: no graphical session), omarchy-launch-browser with
+# BROWSER_RC, wl-copy with WL_COPY_RC
+BROWSER_STUBS='
+omarchy-launch-browser() { printf "omarchy-launch-browser %s\n" "$*" >>"$CASE_DIR/calls"; return "${BROWSER_RC:-0}"; }
+systemctl() { printf "systemctl %s\n" "$*" >>"$CASE_DIR/calls"; return "${GRAPHICAL_SESSION_RC:-1}"; }
+systemd-run() { printf "systemd-run %s\n" "$*" >>"$CASE_DIR/calls"; }
+wl-copy() { printf "wl-copy %s\n" "$*" >>"$CASE_DIR/calls"; return "${WL_COPY_RC:-0}"; }
+'
+
+test_open_saml_browser_wayland() {
+  run_case "$BROWSER_STUBS"'
+    WAYLAND_DISPLAY=wayland-1
+    open_saml_browser "'"$LOGIN_URL"'"'
+  assert_eq "browser with WAYLAND_DISPLAY: returns 0" 0 "$STATUS"
+  assert_eq "browser with WAYLAND_DISPLAY: launched directly" "omarchy-launch-browser $LOGIN_URL" "$CALLS"
+  assert_eq "browser with WAYLAND_DISPLAY: prints nothing" "" "$OUT"
+}
+
+test_open_saml_browser_wayland_fails() {
+  run_case "$BROWSER_STUBS"'
+    WAYLAND_DISPLAY=wayland-1
+    BROWSER_RC=3
+    open_saml_browser "'"$LOGIN_URL"'"'
+  assert_eq "browser launcher failing: returns non-zero" 3 "$STATUS"
+}
+
+test_open_saml_browser_user_manager() {
+  run_case "$BROWSER_STUBS"'
+    GRAPHICAL_SESSION_RC=0
+    open_saml_browser "'"$LOGIN_URL"'"'
+  assert_eq "browser through the user manager: returns 0" 0 "$STATUS"
+  assert_contains "browser through the user manager: checks the graphical session" \
+    "systemctl --user is-active --quiet graphical-session.target" "$CALLS"
+  assert_contains "browser through the user manager: systemd-run --user" \
+    "systemd-run --user --quiet --collect " "$CALLS"
+  assert_contains "browser through the user manager: the launcher resolved inside the unit" \
+    "omarchy-launch-browser \"\$1\" sh $LOGIN_URL" "$CALLS"
+  assert_eq "browser through the user manager: no direct launch" 0 \
+    "$(count_lines omarchy-launch-browser "$CALLS")"
+}
+
+test_open_saml_browser_no_session() {
+  run_case "$BROWSER_STUBS"'
+    open_saml_browser "'"$LOGIN_URL"'"'
+  assert_eq "browser without a graphical session: returns 1" 1 "$STATUS"
+  assert_eq "browser without a graphical session: no direct launch" 0 \
+    "$(count_lines omarchy-launch-browser "$CALLS")"
+  assert_eq "browser without a graphical session: no systemd-run" 0 "$(count_lines systemd-run "$CALLS")"
+}
+
+test_copy_saml_url_wayland() {
+  run_case "$BROWSER_STUBS"'
+    WAYLAND_DISPLAY=wayland-1
+    copy_saml_url "'"$LOGIN_URL"'"'
+  assert_eq "copy with WAYLAND_DISPLAY: returns 0" 0 "$STATUS"
+  assert_eq "copy with WAYLAND_DISPLAY: wl-copy and OSC 52" \
+    "wl-copy -- $LOGIN_URL"$'\n'"osc52 $LOGIN_URL" "$CALLS"
+}
+
+test_copy_saml_url_no_wayland() {
+  run_case "$BROWSER_STUBS"'
+    copy_saml_url "'"$LOGIN_URL"'"'
+  assert_eq "copy without WAYLAND_DISPLAY: returns 0" 0 "$STATUS"
+  assert_eq "copy without WAYLAND_DISPLAY: OSC 52 only" "osc52 $LOGIN_URL" "$CALLS"
+}
+
+test_copy_saml_url_wl_copy_fails() {
+  run_case "$BROWSER_STUBS"'
+    WAYLAND_DISPLAY=wayland-1
+    WL_COPY_RC=1
+    copy_saml_url "'"$LOGIN_URL"'"'
+  assert_eq "copy with a failing wl-copy: returns 0" 0 "$STATUS"
+  assert_contains "copy with a failing wl-copy: OSC 52 still sent" "osc52 $LOGIN_URL" "$CALLS"
+}
+
+test_show_saml_url_interactive() {
+  run_case "$BROWSER_STUBS"'
+    WAYLAND_DISPLAY=wayland-1
+    INTERACTIVE=1
+    show_saml_url "'"$LOGIN_URL"'"'
+  assert_eq "show on a terminal: returns 0" 0 "$STATUS"
+  assert_eq "show on a terminal: launches the browser" 1 "$(count_lines omarchy-launch-browser "$CALLS")"
+  assert_eq "show on a terminal: copies with wl-copy" 1 "$(count_lines wl-copy "$CALLS")"
+  assert_eq "show on a terminal: copies with OSC 52" 1 "$(count_lines osc52 "$CALLS")"
+  assert_eq "show on a terminal: prints the URL on its own line" 1 "$(grep -cxF "$LOGIN_URL" <<<"$OUT")"
+}
+
+test_show_saml_url_detached() {
+  run_case "$BROWSER_STUBS"'
+    WAYLAND_DISPLAY=wayland-1
+    show_saml_url "'"$LOGIN_URL"'"'
+  assert_eq "show detached: returns 0" 0 "$STATUS"
+  assert_eq "show detached: launches the browser" 1 "$(count_lines omarchy-launch-browser "$CALLS")"
+  assert_eq "show detached: prints the URL on its own line" 1 "$(grep -cxF "$LOGIN_URL" <<<"$OUT")"
+  assert_eq "show detached: no wl-copy" 0 "$(count_lines wl-copy "$CALLS")"
+  assert_eq "show detached: no OSC 52" 0 "$(count_lines osc52 "$CALLS")"
+}
+
+test_show_saml_url_no_session() {
+  run_case "$BROWSER_STUBS"'
+    INTERACTIVE=1
+    show_saml_url "'"$LOGIN_URL"'"
+    echo "still running"'
+  assert_eq "show without a graphical session: returns 0" 0 "$STATUS"
+  assert_eq "show without a graphical session: prints the URL on its own line" 1 \
+    "$(grep -cxF "$LOGIN_URL" <<<"$OUT")"
+  assert_contains "show without a graphical session: does not end the CLI" "still running" "$OUT"
+  assert_eq "show without a graphical session: launches nothing" 0 \
+    "$(count_lines 'omarchy-launch-browser\|systemd-run' "$CALLS")"
+}
+
+test_show_saml_url_ignores_ssh() {
+  run_case "$BROWSER_STUBS"'
+    SSH_CONNECTION="10.0.0.2 50000 10.0.0.1 22"
+    WAYLAND_DISPLAY=wayland-1
+    show_saml_url "'"$LOGIN_URL"'"'
+  assert_eq "show over SSH with a graphical session: launches the browser" 1 \
+    "$(count_lines omarchy-launch-browser "$CALLS")"
+  assert_not_contains "show over SSH: no port-forward box" "ssh -L" "$OUT"
+}
+
+# ────────────────────────────────────────────────────────────────────────────────
 
 test_source_guard
 test_help
@@ -252,6 +380,17 @@ test_deliver_saml_id_retries
 test_deliver_saml_id_refused
 test_deliver_saml_id_other_error
 test_deliver_saml_id_invalid
+test_open_saml_browser_wayland
+test_open_saml_browser_wayland_fails
+test_open_saml_browser_user_manager
+test_open_saml_browser_no_session
+test_copy_saml_url_wayland
+test_copy_saml_url_no_wayland
+test_copy_saml_url_wl_copy_fails
+test_show_saml_url_interactive
+test_show_saml_url_detached
+test_show_saml_url_no_session
+test_show_saml_url_ignores_ssh
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 ((failed == 0))

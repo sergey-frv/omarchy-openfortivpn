@@ -215,12 +215,12 @@ flag, a cookie mode.
 - Modify: `tests/fortivpn.test.sh`
 - Modify: `bin/fortivpn`
 
-- [ ] write tests for `open_saml_browser` with stubbed commands: `WAYLAND_DISPLAY` set → direct launch; unset with an active graphical session → `systemd-run --user`; unset without a session → returns 1 and launches nothing
-- [ ] write tests for `copy_saml_url`: `wl-copy` called with the URL when `WAYLAND_DISPLAY` is set, not called when unset; a failing `wl-copy` still returns 0
-- [ ] write tests for `show_saml_url`: with `INTERACTIVE` set it launches the browser, copies and prints the URL; with `INTERACTIVE` empty it launches the browser, prints the URL and calls neither `wl-copy` nor the OSC 52 function; without a graphical session it still prints the URL and returns 0
-- [ ] add `open_saml_browser` and `copy_saml_url` to `bin/fortivpn`
-- [ ] rewrite `show_saml_url` on top of them, without `SSH_CONNECTION` and the port-forward box; remove the `box` helper
-- [ ] run tests - must pass before task 5
+- [x] write tests for `open_saml_browser` with stubbed commands: `WAYLAND_DISPLAY` set → direct launch; unset with an active graphical session → `systemd-run --user`; unset without a session → returns 1 and launches nothing
+- [x] write tests for `copy_saml_url`: `wl-copy` called with the URL when `WAYLAND_DISPLAY` is set, not called when unset; a failing `wl-copy` still returns 0
+- [x] write tests for `show_saml_url`: with `INTERACTIVE` set it launches the browser, copies and prints the URL; with `INTERACTIVE` empty it launches the browser, prints the URL and calls neither `wl-copy` nor the OSC 52 function; without a graphical session it still prints the URL and returns 0
+- [x] add `open_saml_browser` and `copy_saml_url` to `bin/fortivpn`
+- [x] rewrite `show_saml_url` on top of them, without `SSH_CONNECTION` and the port-forward box; remove the `box` helper
+- [x] run tests - must pass before task 5
 
 ### Task 5: Read the paste while waiting for the tunnel
 
