@@ -49,7 +49,7 @@ work     | vpn.example.com:443 |
 work-old | vpn-old.example.com:10443/staff |
 ```
 
-- **name**: letters, digits, `_` and `-`. It becomes the instance name `openfortivpn@<name>.service`.
+- **name**: ASCII letters, digits, `_` and `-`. It becomes the instance name `openfortivpn@<name>.service`.
 - **host:port/realm**: the FortiGate address. The port and the realm are optional.
 - **third column**: kept for compatibility. Extra arguments are ignored with a warning, because the service
   passes only the host, the port and the realm.
@@ -126,11 +126,19 @@ To log in on another device:
 `fortivpn` takes only the `id` from the pasted line and sends it to openfortivpn the way the browser would. The
 address is read as input, not passed as an argument, so it stays out of the shell history. A line that is not
 such an address is rejected with `Not a redirect URL: expected http://127.0.0.1:8020/?id=…`, and `fortivpn up`
-keeps waiting for another paste. When openfortivpn does not answer on the port, `fortivpn` prints
-`openfortivpn is not listening on 127.0.0.1:8020; paste the redirect again`. After a delivered paste, it prints
-`The login is handed to openfortivpn; waiting for the tunnel` and reads no further input. If the gateway rejects
-the pasted redirect, openfortivpn exits with an error, and the attempt ends as a failed connection; start a new one
-with `fortivpn up`.
+keeps waiting for another paste. An `id` longer than 1013 characters is rejected the same way: openfortivpn reads
+at most 1023 bytes of the request. When the port still refuses the connection after about 5 seconds, `fortivpn`
+prints `openfortivpn is not listening on 127.0.0.1:8020; paste the redirect again`. When the connection is made
+but the request fails, for example on a 5-second timeout, `fortivpn` prints
+`Could not hand the redirect to openfortivpn: <curl error>` and keeps waiting for the tunnel and for another paste.
+openfortivpn may already have the `id` then, so paste again only if the tunnel does not come up. After a
+delivered paste, `fortivpn` prints `The login is handed to openfortivpn; waiting for the tunnel` and reads no
+further input. If the gateway rejects the pasted redirect, openfortivpn exits with an error, and the attempt ends
+as a failed connection; start a new one with `fortivpn up`.
+
+`fortivpn up` reads the paste only while it runs in the foreground of the terminal. Started with `&` or moved to
+the background with `Ctrl+Z` and `bg`, it keeps waiting for the tunnel but does not read the terminal, since the
+terminal would stop it for reading; bring it back with `fg` to paste.
 
 The login can take up to 5 minutes. openfortivpn itself stops waiting after about 50 seconds; the wrapper
 `/usr/local/lib/openfortivpn-saml` then starts it again with the same login URL, until the start timeout of the
@@ -158,8 +166,7 @@ Run `fortivpn up` in that SSH session and open the printed login URL in the loca
 
 The script disconnects the tunnel. It removes the generated profile configs, the drop-in, the wrapper
 `/usr/local/lib/openfortivpn-saml`, the polkit rule, the `fortivpn` link, the `openfortivpn` package and the
-plugin. The profile file `~/.config/openfortivpn-profiles.conf`
-stays.
+plugin. The profile file `~/.config/openfortivpn-profiles.conf` stays.
 
 `omarchy plugin remove sergey-frv.openfortivpn` removes only the widget and leaves the system part in place.
 

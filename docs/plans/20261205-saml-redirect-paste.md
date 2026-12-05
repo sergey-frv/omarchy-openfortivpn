@@ -30,6 +30,10 @@ flag, a cookie mode.
     logs `Finally failed to retrieve SAML authentication token` and exits with an error; no option changes this;
   - a request that does not match costs one of the 5 passes;
   - the only accepted request is `GET /?id=<id>`; the id is alphanumerics and `-`, shorter than 1024 characters;
+    the request is read with one `read()` of at most 1023 bytes, which must hold `GET /?id=`, the id and the
+    delimiter after it, so an id longer than 1013 characters is rejected;
+  - every request read gets `HTTP/1.1 200 OK`, a rejected one too, and the answer comes before openfortivpn
+    contacts the gateway;
   - the login URL is the same on every start of a profile;
   - log lines go to stdout and are flushed after each line.
 - openfortivpn installs its SIGTERM handler only in the tunnel loop (`src/io.c`). While it waits for the login,
@@ -72,6 +76,9 @@ flag, a cookie mode.
   and stdin in a temp file. Functions are inherited by process substitutions, so `follow_invocation` can run
   against a stubbed `journalctl`.
 - **Wrapper**: run as a program against a fake openfortivpn named by `OPENFORTIVPN_BIN`.
+- **Terminal and locale**: the reading of a partial line runs `follow_invocation` on a pseudo-terminal of
+  python3's `pty` module, since `read -t 0` and Ctrl+D behave differently on a pipe. The checks of ids, profile
+  names and hosts outside ASCII run with `LC_ALL=en_US.utf8`, and a test first checks that its ranges match `é`.
 - Run: `bash tests/fortivpn.test.sh` and `node --test tests/`. Both must pass after every task.
 - No e2e tests in the project. What needs systemd and the real gateway is listed under Post-Completion.
 
@@ -107,11 +114,17 @@ flag, a cookie mode.
   failure end the CLI: a host without a graphical session still gets the URL printed, an invalid paste does not
   end `fortivpn up`. No function ends with a bare `[[ … ]] && command`.
 - **`saml_redirect_id <line>`** prints the id and returns 0, or returns 1. Accepted, after trimming whitespace:
-  `[http://](127.0.0.1|localhost):$SAML_PORT/?id=<id>[&…]`, id `[A-Za-z0-9-]+`, shorter than 1024 characters.
-- **`deliver_saml_id <id>`** requests `http://127.0.0.1:$SAML_PORT/?id=<id>` with `curl -fsS -o /dev/null
+  `[http://](127.0.0.1|localhost):$SAML_PORT/?id=<id>[&…]`, id of ASCII letters, digits and `-`, at most 1013
+  characters (`SAML_ID_MAX`). The bracket expressions list the ASCII letters and digits one by one
+  (`ASCII_ALNUM`): in a UTF-8 locale such as `en_US.UTF-8` the ranges `A-Z`, `a-z` and `0-9` of a bash regex also
+  match `é` or `²`, which openfortivpn rejects after answering 200 OK. `PROFILE_RE`, the profile check of the
+  wrapper and the name, host and port checks of `install.sh` list them the same way.
+- **`deliver_saml_id <id>`** requests `http://127.0.0.1:$SAML_PORT/?id=<id>` with `curl -sS -o /dev/null
   --max-time 5 --noproxy '*'`. The URL goes through `--config -` on stdin: the id is a bearer token for the
   gateway and must not appear on a command line or reach a proxy. A refused connection is retried every 0.5 s
-  for about 5 s. Returns 0 when openfortivpn answered.
+  for about 5 s. Returns 0 when the request reached the listener (its answer is always 200 OK), 1 when the
+  connection is still refused after the retries, 2 for an invalid id or any other curl failure, with
+  `Could not hand the redirect to openfortivpn: <reason>` printed.
 - **`open_saml_browser <url>`**: `omarchy-launch-browser` directly when `WAYLAND_DISPLAY` is set; otherwise,
   when `systemctl --user is-active --quiet graphical-session.target`, through `systemd-run --user --quiet
   --collect` with the launcher resolved inside the unit (the caller's `PATH` over SSH may lack it); otherwise
@@ -124,12 +137,16 @@ flag, a cookie mode.
   is removed.
 - **`handle_paste <line>`**: empty line → nothing; not a redirect → `Not a redirect URL: expected
   http://127.0.0.1:8020/?id=…`; delivered → message, returns 0; port closed after the retries → message that
-  openfortivpn is not listening, paste again. Returns 1 in every case but a delivery.
-- **`follow_invocation`**: after the URL was shown and while `INTERACTIVE`, every pass checks stdin with
-  `read -t 0` and reads the line when there is one. Two properties of `read` matter here: `read -t 0` also
-  succeeds at end of input, and a last line without a newline makes `read` return 1 with the line filled in.
-  So a line is handled whenever it is non-empty, and reading stops when `read` fails. After a delivery stdin is
-  not read again. Everything else in the loop stays: tunnel up, failure message, Ctrl+C.
+  openfortivpn is not listening, paste again; any other failed delivery → only the reason from `deliver_saml_id`,
+  no request to paste again, since openfortivpn may have the id. Returns 1 in every case but a delivery.
+- **`follow_invocation`**: after the URL was shown and while `INTERACTIVE`, every pass in which the process is
+  the foreground job of its terminal (`in_foreground`, from `/proc/$$/stat`; a background job that reads the
+  terminal is stopped by SIGTTIN) checks stdin with `read -t 0` and reads the line when there is one. The read is
+  bounded (`read -t 0.1`): Ctrl+D on a terminal hands over the text typed so far without a newline, and an
+  unbounded `read` would wait for the rest of the line and stop watching the unit. A part read before the timeout
+  is kept and joined with the rest of its line on a later pass. Two more properties of `read` matter here:
+  `read -t 0` also succeeds at end of input, and a last line without a newline makes `read` return 1 with the
+  line filled in. So a line is handled whenever `read` does not time out, and reading stops when `read` fails. After a delivery stdin is not read again. Everything else in the loop stays: tunnel up, failure message, Ctrl+C.
 - **`usage`**: the two lines about SSH and the port forward are replaced by the paste and the forward as the
   alternative.
 
@@ -138,7 +155,8 @@ flag, a cookie mode.
 - Installed as `/usr/local/lib/openfortivpn-saml`, root-owned, mode 755. Never run from the plugin folder: it is
   writable by the user and the unit runs as root.
 - No `set -e`: if the wrapper died while the tunnel is up, openfortivpn would lose the reader of its output.
-- Argument: the profile, checked against `^[A-Za-z0-9_-]+$`. A bad name ends the wrapper with the line
+- Argument: the profile, checked against `^[A-Za-z0-9_-]+$` with the ASCII letters and digits listed one by one,
+  since systemd passes the UTF-8 `LANG` of `locale.conf` on to the unit. A bad name ends the wrapper with the line
   `ERROR:  invalid profile '<name>'`, the format `failure_message` of the CLI looks for. The binary is
   `/usr/bin/openfortivpn`; the variable `OPENFORTIVPN_BIN` replaces it in tests.
 - Loop:
@@ -275,6 +293,8 @@ flag, a cookie mode.
 - [x] verify every item of the Overview is implemented
 - [x] verify the edge cases of Technical Details: invalid paste, closed port, second paste, end of input, old drop-in without the wrapper, a host without a graphical session
 - [x] ➕ write a test: in `follow_invocation` a delivery to a closed port keeps the reading on, and the redirect pasted again is delivered (the closed port was tested only in `handle_paste`)
+- [x] ➕ list the ASCII letters and digits one by one in the id, profile, host and port checks: in a UTF-8 locale the ranges also match `é` or `²`; tests in `en_US.utf8`
+- [x] ➕ bound the read of the paste and keep a partial line: Ctrl+D after typed text made the unbounded `read` block the watch of the unit; test on a pseudo-terminal
 - [x] `grep -n -E 'SSH_CONNECTION|box ' bin/fortivpn` finds nothing
 - [x] `git diff --stat main` lists no change in `Panel.qml`, `Service.qml`, `Model.js`, `i18n/`
 - [x] run the full suite on a terminal and with output piped to a file: `bash tests/fortivpn.test.sh && node --test tests/`; the results are the same
@@ -290,7 +310,7 @@ flag, a cookie mode.
 - [x] README, same section: an attempt started from the widget or the key takes the paste through `fortivpn up` on a terminal, which attaches to it; `fortivpn toggle` would disconnect it instead
 - [x] README, Uninstall and Development: the wrapper in the list of removed files; `bash tests/fortivpn.test.sh`
 - [x] no CLAUDE.md in the repository: nothing to update there
-- [x] move this plan to `docs/plans/completed/` (left in place - the harness moves the plan after all phases finish)
+- the plan stays in `docs/plans/`: the harness moves it to `docs/plans/completed/` after all phases finish
 
 ## Post-Completion
 
@@ -308,6 +328,10 @@ flag, a cookie mode.
 - `fortivpn log` shows the lines tagged `openfortivpn`, as before;
 - through herdr over SSH: the prompt works, and whether OSC 52 reaches the client's clipboard (not known yet);
 - a plain SSH session to a machine with a graphical session: the browser opens there through `systemd-run --user`.
+
+**Not covered by the tests**: the wrapper's branch that passes a SIGTERM on to an openfortivpn started after the
+signal (`system/openfortivpn-saml`, the `kill -TERM "$child"` after the start). The signal has to arrive between
+the restart check and the next start; no deterministic test reaches that window. Check it by reading the code.
 
 **Other machines**: `omarchy plugin update sergey-frv.openfortivpn`, then
 `~/.config/omarchy/plugins/sergey-frv.openfortivpn/install.sh` once, to get the wrapper and the new drop-in.

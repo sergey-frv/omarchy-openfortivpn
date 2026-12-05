@@ -15,7 +15,9 @@ GIVE_UP_LINE="Finally failed to retrieve SAML authentication token"
 TUNNEL_UP_LINE="Tunnel is up and running."
 
 profile="${1:-}"
-if [[ ! "$profile" =~ ^[A-Za-z0-9_-]+$ ]]; then
+# ASCII letters and digits listed one by one: in a UTF-8 locale, which systemd passes on from locale.conf,
+# the ranges A-Z, a-z and 0-9 also match letters and digits such as é or ²
+if [[ ! "$profile" =~ ^[0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-]+$ ]]; then
   # The format of openfortivpn's own errors, which `fortivpn` shows when the unit fails
   printf "ERROR:  invalid profile '%s'\n" "$profile"
   exit 1
