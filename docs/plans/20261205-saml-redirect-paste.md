@@ -272,11 +272,12 @@ flag, a cookie mode.
 
 ### Task 8: Verify acceptance criteria
 
-- [ ] verify every item of the Overview is implemented
-- [ ] verify the edge cases of Technical Details: invalid paste, closed port, second paste, end of input, old drop-in without the wrapper, a host without a graphical session
-- [ ] `grep -n -E 'SSH_CONNECTION|box ' bin/fortivpn` finds nothing
-- [ ] `git diff --stat main` lists no change in `Panel.qml`, `Service.qml`, `Model.js`, `i18n/`
-- [ ] run the full suite on a terminal and with output piped to a file: `bash tests/fortivpn.test.sh && node --test tests/`; the results are the same
+- [x] verify every item of the Overview is implemented
+- [x] verify the edge cases of Technical Details: invalid paste, closed port, second paste, end of input, old drop-in without the wrapper, a host without a graphical session
+- [x] ➕ write a test: in `follow_invocation` a delivery to a closed port keeps the reading on, and the redirect pasted again is delivered (the closed port was tested only in `handle_paste`)
+- [x] `grep -n -E 'SSH_CONNECTION|box ' bin/fortivpn` finds nothing
+- [x] `git diff --stat main` lists no change in `Panel.qml`, `Service.qml`, `Model.js`, `i18n/`
+- [x] run the full suite on a terminal and with output piped to a file: `bash tests/fortivpn.test.sh && node --test tests/`; the results are the same
 
 ### Task 9: [Final] Update documentation
 

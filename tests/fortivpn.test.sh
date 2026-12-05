@@ -487,6 +487,18 @@ test_follow_invocation_paste_after_invalid() {
   assert_contains "follow with a paste after an invalid one: runs to the tunnel" "Tunnel is up" "$OUT"
 }
 
+test_follow_invocation_paste_not_listening() {
+  run_case "$FOLLOW_STUBS"'
+    DELIVER_RC=1
+    follow_invocation openfortivpn@work.service inv-1
+    echo "returned $?"' <(printf '%s\n' "$REDIRECT" "$REDIRECT")
+  assert_contains "follow when openfortivpn does not listen: asks to paste again" "paste the redirect again" "$OUT"
+  assert_eq "follow when openfortivpn does not listen: the paste again is delivered too" 2 \
+    "$(count_lines deliver "$CALLS")"
+  assert_contains "follow when openfortivpn does not listen: runs to the tunnel" "Tunnel is up" "$OUT"
+  assert_contains "follow when openfortivpn does not listen: loop returns 0" "returned 0" "$OUT"
+}
+
 test_follow_invocation_end_of_input() {
   follow_case ""
   assert_eq "follow at end of input: returns 0" 0 "$STATUS"
@@ -890,6 +902,7 @@ test_show_saml_url_paste_instruction
 test_follow_invocation_paste_delivered
 test_follow_invocation_paste_invalid
 test_follow_invocation_paste_after_invalid
+test_follow_invocation_paste_not_listening
 test_follow_invocation_end_of_input
 test_follow_invocation_last_line_without_newline
 test_follow_invocation_detached
