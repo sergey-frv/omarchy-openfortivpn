@@ -149,6 +149,20 @@ test_settings_in_file() {
   assert_file_error "keys are lowercase" "$WORK"$'\nSplit = true' "2: unknown setting 'Split': expected split or route"
   assert_file_error "a setting with a | is a profile line" "$WORK"$'\nsplit = true |' \
     "2: profile name 'split = true' must match ^[A-Za-z0-9_-]+\$"
+
+  assert_file "1024 route lines in each of two profiles" "$(many_routes a 1024)"$'\n'"$(many_routes b 1024)" \
+    $'a vpn.example.com - -\nb vpn.example.com - -'
+  assert_file_error "1025 route lines" "$(many_routes a 1025)" "1026: more than 1024 routes in the profile"
+  assert_settings_error "1025 route lines: the reader of one profile refuses them too" a "$(many_routes a 1025)" \
+    "1026: more than 1024 routes in the profile"
+}
+
+# many_routes <profile> <count>: a section with so many different names
+many_routes() {
+  local -a names
+  mapfile -t names < <(seq "$2")
+  printf '%s | vpn.example.com |\n' "$1"
+  printf 'route = h%s.example.com\n' "${names[@]}"
 }
 
 test_crlf() {
@@ -618,6 +632,79 @@ test_edit_failures() {
     "$(ls -A "$EDIT_DIR")"
 }
 
+# The root script refuses a longer file, and then no profile connects
+test_edit_limits() {
+  local text=$'work | a |\n# é' pad # é is two bytes, and bytes are what counts
+  pad=$((65536 - $(printf '%s\nroute = 10.0.0.0/8' "$text" | wc -c)))
+  printf -v pad '%*s' "$pad" ""
+  text+="${pad// /x}"
+  run_edit "$text" "LC_ALL=$UTF8_LOCALE"'; edit profiles_add_route "$1" work 10.0.0.0/8; wc -c <"$1"'
+  assert_eq "a change up to 64 KiB" $'0 changed=1\n65536' "$STATUS $OUT"
+  assert_edit_error "a change beyond 64 KiB" "${text}x" \
+    "LC_ALL=$UTF8_LOCALE"'; edit profiles_add_route "$1" work 10.0.0.0/8' \
+    "$EDIT_FILE would become longer than 64 KiB, the limit of the file"
+
+  text="$(many_routes work 1023)"
+  run_edit "$text" 'edit profiles_add_route "$1" work 10.0.0.0/8; edit profiles_add_route "$1" work h1.example.com
+    edit profiles_add_route "$1" work 10.0.0.0/9'
+  assert_eq "the 1024th route is added, the next one is not" \
+    $'1 changed=1\nchanged=\nerror the profile \'work\' has 1024 routes already, the limit of a profile' "$STATUS $OUT"
+  assert_eq "the next one is not added: the file is kept" "$text"$'\nroute = 10.0.0.0/8x' "$TEXT"
+}
+
+# The editor saves after the last look at the file, right before the file is replaced
+test_edit_race() {
+  local how name
+  # In FILE the text of the editor, written into the file or moved over it
+  for how in 'cat "$FILE.new" >"$FILE"; rm "$FILE.new"' 'command mv "$FILE.new" "$FILE"'; do
+    name="an editor saves at the last moment, ${how%% *}"
+    run_edit "$EDITED" '
+      FILE="$1" SAVED=""
+      mv() { [[ -n "$SAVED" ]] || { echo "lab | b |" >"$FILE.new"; '"$how"'; SAVED=1; }; command mv "$@"; }
+      edit profiles_set_split "$1" work false'
+    assert_eq "$name: an error, its text is kept" \
+      "1 error $EDIT_FILE was changed by another program and is left as it is lab | b |"$'\nx' "$STATUS $OUT $TEXT"
+    assert_eq "$name: no temporary file is left" profiles.conf "$(ls -A "$EDIT_DIR")"
+    run_edit "$EDITED" '
+      profiles_set_split "$1" work false
+      FILE="$1" SAVED=""
+      mv() { [[ -n "$SAVED" ]] || { echo "lab | b |" >"$FILE.new"; '"$how"'; SAVED=1; }; command mv "$@"; }
+      edit profiles_restore "$1"'
+    assert_eq "$name of an undo: an error, its text is kept" \
+      "1 error $EDIT_FILE was changed by another program and is left as it is lab | b |"$'\nx' "$STATUS $OUT $TEXT"
+  done
+
+  run_edit "$EDITED" '
+    FILE="$1" CALLS=0
+    mv() {
+      CALLS=$((CALLS + 1))
+      ((CALLS < 2)) || { echo "mv: Input/output error" >&2; return 1; }
+      echo "lab | b |" >"$FILE"
+      command mv "$@"
+    }
+    edit profiles_set_split "$1" work false'
+  assert_eq "the text of the editor cannot be put back: the error names the file that holds it" \
+    "1 lab | b |" "$STATUS $(cat "$(sed -n "s/^error cannot write .*: the text another program saved meanwhile is in //p" <<<"$OUT")")"
+
+  # And once more while its first text is being put back
+  run_edit "$EDITED" '
+    FILE="$1" CALLS=0
+    mv() { CALLS=$((CALLS + 1)); echo "lab | save $CALLS |" >"$FILE"; command mv "$@"; }
+    edit profiles_set_split "$1" work false'
+  assert_eq "an editor saves twice at the last moment: the file has the first text" \
+    $'1 lab | save 1 |\nx' "$STATUS $TEXT"
+  assert_eq "an editor saves twice at the last moment: the error names the file with the second text" "lab | save 2 |" \
+    "$(cat "$(sed -n "s/^error cannot write .*: the text another program saved meanwhile is in //p" <<<"$OUT")")"
+
+  # A file system or an mv that cannot exchange two files
+  run_edit "$EDITED" '
+    mv() { [[ "$1" != --exchange ]] || { echo "mv: cannot exchange: Invalid argument" >&2; return 1; }; command mv "$@"; }
+    edit profiles_set_split "$1" work false'
+  assert_eq "files cannot be exchanged: the file is replaced" "0 changed=1 ${EDITED/split=true/split=false}x" \
+    "$STATUS $OUT $TEXT"
+  assert_eq "files cannot be exchanged: no temporary file is left" profiles.conf "$(ls -A "$EDIT_DIR")"
+}
+
 test_edit_restore() {
   local change
   for change in 'profiles_add_route "$1" work 192.0.2.10' 'profiles_remove_route "$1" work 10.0.0.0/16' \
@@ -704,32 +791,43 @@ fi
 [[ "$calls" != "${KILL_AT:-}" ]] || kill -KILL "$(<"$CASE/pid")"
 STUB
 
-  # The routing table is the file routes, in the format of `ip route show`
+  # The routing table is the file routes, in the format of `ip route show`. `route get … from` runs in parallel, so it
+  # is no numbered call
   cat >"$STUBS/ip" <<'STUB'
 #!/bin/bash
-source "${0%/*}/step"
+if [[ "$*" == *" from "* ]]; then source "${0%/*}/common"; else source "${0%/*}/step"; fi
 die() { echo "RTNETLINK answers: $1" >&2; exit 2; }
+if [[ "$*" == "-4 -o addr show dev ppp0" ]]; then
+  [[ -n "${NO_ADDRESS:-}" ]] ||
+    echo '7: ppp0    inet 10.0.0.1 peer 10.0.0.2/32 scope global ppp0\       valid_lft forever preferred_lft forever'
+  exit
+fi
 [[ "$1 $2" == "-4 route" ]] || die "Invalid argument"
 mapfile -t table <"$CASE/routes"
 number() { local IFS=.; set -- $1; echo $(($1 << 24 | $2 << 16 | $3 << 8 | $4)); }
 
+# split_prefix <line of the table>: sets PREFIX, its address, and LENGTH
+split_prefix() {
+  local type rest
+  read -r type rest <<<"$1"
+  [[ "$type" == [0-9]* || "$type" == default ]] || read -r type _ <<<"$rest"
+  [[ "$type" != default ]] || type=0.0.0.0/0
+  [[ "$type" == */* ]] || type+=/32
+  PREFIX="${type%/*}" LENGTH="${type#*/}"
+}
+
+# inside <address> <prefix address> <length>
+inside() { (($(number "$1") >> (32 - $3) == $(number "$2") >> (32 - $3))); }
+
 # The longest prefix, then the first line: sets FOUND
 lookup() {
-  local address line prefix length mask best=-1
-  address="$(number "$1")"
+  local line best=-1
   FOUND=""
   for line in "${table[@]}"; do
-    prefix="${line%% *}"
-    case "$prefix" in
-    default) prefix=0.0.0.0/0 ;;
-    [0-9]*/*) ;;
-    [0-9]*) prefix+=/32 ;;
-    *) continue ;;
-    esac
-    length="${prefix#*/}"
-    mask=$((0xffffffff << (32 - length) & 0xffffffff))
-    if ((length > best && (address & mask) == $(number "${prefix%/*}"))); then
-      best="$length"
+    [[ "$line" == [0-9d]* ]] || continue
+    split_prefix "$line"
+    if ((LENGTH > best)) && inside "$1" "$PREFIX" "$LENGTH"; then
+      best="$LENGTH"
       FOUND="$line"
     fi
   done
@@ -739,6 +837,24 @@ verb="$3"
 shift 3
 case "$verb" in
 show)
+  if [[ "$1" == match || "$1" == root ]]; then
+    for line in "${table[@]}"; do
+      split_prefix "$line"
+      if [[ "$1" == match ]]; then
+        inside "$2" "$PREFIX" "$LENGTH" || continue
+      else
+        length="${2#*/}"
+        ((LENGTH >= length)) && inside "$PREFIX" "${2%/*}" "$length" || continue
+      fi
+      printf '%s\n' "$line"
+    done
+    exit
+  fi
+  if [[ "$*" == "table local type local" ]]; then
+    printf 'local %s dev ppp0 proto kernel scope host src 10.0.0.1 \n' 10.0.0.1
+    printf 'local %s dev wlan0 proto kernel scope host src 192.0.2.2 \n' 10.9.0.10 192.0.2.2
+    exit
+  fi
   [[ "$*" == "" || "$*" == "proto 213" ]] || die "Invalid argument"
   for line in "${table[@]}"; do [[ "$line " != *" $*"* ]] || printf '%s\n' "$line"; done
   exit
@@ -942,7 +1058,7 @@ run_split() {
   TABLE="$(<"$CASE/routes")"
   APPLIED="$(cat "$CASE/run/work/applied" 2>/dev/null)"
   DNS="$(<"$CASE/default-route") $(paste -sd' ' "$CASE/domain")"
-  CALLS="$(grep -vE '^ip -4 route (show|get)|^resolvectl (dns|domain|default-route) ppp0$' "$CASE/calls")"
+  CALLS="$(grep -vE '^ip -4 (route (show|get)|-o addr)|^resolvectl (dns|domain|default-route) ppp0$' "$CASE/calls")"
 }
 
 run_apply() { run_split "$@" -- "$SPLIT" apply work; }
@@ -1078,7 +1194,7 @@ test_full_set() {
   sed -i '/^default/d' "$CASE/routes"
   echo "default dev ppp0 scope link" >>"$CASE/routes"
   run_split -- "$SPLIT" apply work
-  assert_eq "no physical default route" "1 ERROR:  no default route outside ppp0: the VPN gateway would be unreachable" \
+  assert_eq "no physical default route" "1 ERROR:  no route to the VPN gateway outside ppp0" \
     "$STATUS $OUT"
 }
 
@@ -1180,6 +1296,27 @@ asked_servers() { grep -o '@[^ ]*' "$CASE/digs" | tr -d @ | paste -sd' '; }
 
 # run_apply when no DNS server replies: the script asks again for a second, not for ten
 apply_silent() { run_split -- bash -c 'source "$1"; DNS_TIMEOUT=1; main apply work' split-test "$SPLIT"; }
+
+# A query must not leave through another interface
+test_dns_binding() {
+  new_split_case $'split = true\nroute = corp.example.com'
+  set_answer 10.0.0.53 corp.example.com 10.2.0.10
+  run_apply
+  assert_contains "a query is sent from the address of ppp0" " -b 10.0.0.1 " "$(<"$CASE/digs")"
+  remember
+  run_apply NO_ADDRESS=1
+  assert_unchanged "ppp0 without an address" "ERROR:  ppp0 has no IPv4 address"
+  assert_eq "ppp0 without an address: no query" "" "$(<"$CASE/digs")"
+
+  new_split_case $'split = true\nroute = corp.example.com'
+  set_answer 10.0.0.54 corp.example.com 10.2.0.10
+  run_split -- bash -c '
+    source "$1"
+    eval "original_$(declare -f resolve_names)"
+    resolve_names() { ip -4 route del 10.0.0.53 dev ppp0 proto 213 9>&-; original_resolve_names; }
+    main apply work' split-test "$SPLIT"
+  assert_eq "the route to a DNS server is lost: the other one is asked" "0 10.0.0.54" "$STATUS $(asked_servers)"
+}
 
 test_dns_servers() {
   new_split_case $'split = true\nroute = corp.example.com'
@@ -1355,11 +1492,87 @@ $DNS_ROUTES" "no "
   route="$GATEWAY via 192.0.2.9 dev wlan0 proto static"
   new_split_case "split = false"
   add_route "$route"
-  run_split -- true
-  remember
   run_apply
-  assert_unchanged "a gateway route with another next hop exists" \
-    "ERROR:  $GATEWAY already has another route: $route"
+  assert_applied "a gateway route with another next hop exists: it is in use" "$(grep /1 <<<"$FULL_ROUTES")
+$route" "yes ~."
+}
+
+# The connection to the gateway must not move to another router when the script pins its route
+test_gateway_hop() {
+  local hop="$GATEWAY via 192.0.2.9 dev wlan0 proto 213" route
+  new_split_case "split = false"
+  add_route "203.0.0.0/16 dev eth7 proto static"
+  add_route "203.0.113.0/24 via 192.0.2.9 dev wlan0 proto static"
+  add_route "203.0.113.0/25 dev ppp0 proto static"
+  add_route "blackhole 203.0.113.4/30 proto static"
+  run_apply
+  assert_contains "the gateway is behind another router: its route has that next hop" $'\n'"$hop"$'\n' $'0\n'"$TABLE"$'\n'
+  run_split -- "$SPLIT" refresh work
+  assert_eq "the gateway is behind another router: refresh changes nothing" "0  " "$STATUS $OUT $CALLS"
+  sed -i '/^203\.0\.113\.0\/24 /d' "$CASE/routes"
+  run_split -- "$SPLIT" refresh work
+  assert_contains "the route of that router is gone: refresh follows the next best one" \
+    "$GATEWAY dev eth7 proto 213" "$STATUS $TABLE"
+
+  # The default router is in no network of the computer, and the gateway is behind another one
+  new_split_case "split = false"
+  sed -i '/^default/d' "$CASE/routes"
+  add_route "default via 198.51.100.9 dev wlan0 proto dhcp metric 600 onlink"
+  add_route "203.0.113.0/24 via 192.0.2.9 dev wlan0 proto static"
+  run_apply
+  assert_eq "the gateway is behind another router, the default one is onlink: both have a route" \
+    "0 |198.51.100.9 dev wlan0 proto 213 scope link|$hop" \
+    "$STATUS $OUT|$(grep '^198.51.100.9 ' <<<"$TABLE")|$(grep "^$GATEWAY " <<<"$TABLE")"
+
+  # Without any default route
+  new_split_case "split = false"
+  sed -i '/^default/d' "$CASE/routes"
+  add_route "203.0.113.0/24 dev wlan0 proto kernel scope link src 203.0.113.9"
+  run_apply
+  assert_contains "the gateway is in the local network: its route has no router" "$GATEWAY dev wlan0 proto 213" \
+    "$STATUS $TABLE"
+  assert_eq "the gateway is in the local network, no default route: succeeds" "0 " "$STATUS $OUT"
+}
+
+# A longer prefix wins over the subnet of the list
+test_exceptions() {
+  local bypass="WARN:   a part of 10.3.0.0/16 has another route and bypasses the VPN:"
+  local route="10.3.5.0/24 via 192.0.2.9 dev wlan0 proto static"
+  new_split_case $'split = true\nroute = 10.3.0.0/16\nroute = 10.3.0.0/16\nroute = 10.4.0.0/16'
+  add_route "$route"
+  add_route "10.0.0.0/8 dev eth7 proto static"
+  add_route "10.3.6.0/24 dev ppp0 proto static"
+  run_apply
+  assert_applied "a foreign route inside a subnet of the list" "$route
+10.0.0.0/8 dev eth7 proto static
+10.3.6.0/24 dev ppp0 proto static
+10.3.0.0/16 dev ppp0 proto 213 scope link
+10.4.0.0/16 dev ppp0 proto 213 scope link
+$DNS_ROUTES" "no " "$bypass 10.3.5.0/24 via 192.0.2.9 dev wlan0"
+  add_route "blackhole 10.3.7.0/24 proto static"
+  run_apply
+  assert_eq "two foreign routes inside a subnet of the list: one warning" \
+    "0 $bypass 10.3.5.0/24 via 192.0.2.9 dev wlan0, blackhole 10.3.7.0/24" "$STATUS $OUT"
+
+  # Own routes inside the subnet, the one to the gateway from the full tunnel included
+  new_split_case $'split = false\nroute = corp.example.com'
+  run_apply
+  set_list $'split = true\nroute = corp.example.com\nroute = 10.2.0.0/16'
+  set_answer 10.0.0.53 corp.example.com 10.2.0.10
+  run_apply
+  run_apply
+  assert_eq "own routes inside a subnet of the list: no warning" "0 " "$STATUS $OUT"
+}
+
+# The kernel delivers packets to an address of the computer itself before it looks at any route of the list
+test_own_address() {
+  new_split_case $'split = true\nroute = 10.9.0.10\nroute = 10.9.0.1\nroute = 10.0.0.1/32\nroute = corp.example.com'
+  set_answer 10.0.0.53 corp.example.com 192.0.2.2
+  run_apply
+  assert_applied "an address of the computer in the list" "$(
+    printf '%s dev ppp0 proto 213 scope link\n' 10.9.0.10 10.9.0.1 10.0.0.1 192.0.2.2)
+$DNS_ROUTES" "no ~corp.example.com" "WARN:   10.9.0.10 is an address of this computer and does not go through the VPN
+WARN:   10.0.0.1 is an address of this computer and does not go through the VPN"
 }
 
 test_gateway_in_tunnel() {
@@ -1540,6 +1753,11 @@ failing_call() (
 )
 
 test_too_many_routes() {
+  # The longest list a profile may have: it must fit together with the DNS servers
+  new_split_case "split = true$(printf '\nroute = 10.8.%s' {0..3}.{0..255})"
+  run_split -- bash -c 'source "$1"; run() { :; }; main apply work' split-test "$SPLIT"
+  assert_eq "1024 routes and the DNS servers" "0 " "$STATUS $OUT"
+
   new_split_case $'split = true\nroute = corp.example.com\nroute = 10.1.0.0/16'
   set_answer 10.0.0.53 corp.example.com 10.2.0.10 10.2.0.11
   run_split -- true
@@ -1567,6 +1785,24 @@ $DNS_ROUTES" "no ~corp.example.com ~git.example.com"
   set_answer 10.0.0.53 git.example.com 10.4.0.3 10.4.0.4
   run_split -- bash -c "$few" split-test "$SPLIT" refresh
   assert_unchanged "the list and the current addresses are too many" "ERROR:  the list needs more than 8 routes"
+
+  # Names that share their addresses, also with the list, share the routes too
+  new_split_case $'split = true\nroute = corp.example.com\nroute = git.example.com\nroute = 10.3.0.1'
+  printf '%s\n' "split true" "address corp.example.com 10.3.0."{9,1,2,3,4} "address git.example.com 10.3.0."{8,1,2,3,4} \
+    >"$CASE/run/work/applied"
+  set_answer 10.0.0.53 corp.example.com 10.3.0.{1,2,3,4}
+  set_answer 10.0.0.53 git.example.com 10.3.0.{1,2,3,4}
+  run_split -- bash -c "$few" split-test "$SPLIT" apply
+  assert_eq "8 routes for shared addresses: the old ones stay" "0  corp 10.3.0.9 git 10.3.0.8 8" \
+    "$STATUS $OUT $(sed -nE 's/^address (corp|git)\S* (10\.3\.0\.[89])$/\1 \2/p' <<<"$APPLIED" | paste -sd' ') $(
+      grep -c 'proto 213' <<<"$TABLE")"
+  # An old address that another name still uses makes no room
+  set_answer 10.0.0.53 corp.example.com 10.3.0.{1,2,3,4,5}
+  set_answer 10.0.0.53 git.example.com 10.3.0.{1,2,3,4,9}
+  run_split -- bash -c "$few" split-test "$SPLIT" refresh
+  assert_eq "one route too many: the oldest address that no name shares makes room" \
+    "0  10.3.0.1 10.3.0.2 10.3.0.3 10.3.0.4 10.3.0.5 10.3.0.9" \
+    "$STATUS $OUT $(awk '$1 ~ /^10\.3\./ {print $1}' <<<"$TABLE" | paste -sd' ')"
 }
 
 # The profile file is read as the user, and its content is hostile
@@ -1783,6 +2019,9 @@ CASES
   assert_eq "prepare: a profile may be called lock" "0 managed" "$STATUS $OUT"
 }
 
+SECOND="ERROR:  the VPN of the profile 'lab' is running, disconnect it first: the split tunnel works with one VPN at a \
+time"
+
 test_prepare_cleans() {
   local state
   # What a killed run leaves: the state, and routes
@@ -1813,8 +2052,9 @@ test_prepare_cleans() {
     case "$state" in
     "active $OTHER_RUN" | "activating $OTHER_RUN")
       assert_eq "prepare: the other profile is ${state% *}: its state and the routes stay" \
-        "0 $(with_routes "$GATEWAY via 192.0.2.1 dev wlan0 proto 213") gateway mode" \
-        "$STATUS $TABLE $(cd "$CASE/run/lab" && echo *)"
+        "$(with_routes "$GATEWAY via 192.0.2.1 dev wlan0 proto 213") gateway mode" \
+        "$TABLE $(cd "$CASE/run/lab" && echo *)"
+      assert_eq "prepare: the other profile is ${state% *}: refused" "1 ||$SECOND" "$STATUS $OUT|$MODE_FILE|$ERRORS"
       ;;
     *)
       assert_eq "prepare: the other profile is ${state% *}, run ${state#* }: cleaned up" "0 $(with_routes) gone" \
@@ -1822,6 +2062,38 @@ test_prepare_cleans() {
       ;;
     esac
   done
+}
+
+test_prepare_second() {
+  local modes
+  for modes in "legacy managed" "managed legacy" "legacy legacy"; do
+    new_start_case ""
+    [[ "$modes" != *" managed" ]] || set_list "split = false"
+    mkdir "$CASE/run"
+    add_profile lab "${modes% *}" "$OTHER_RUN"
+    set_unit lab activating "$OTHER_RUN"
+    run_prepare
+    if [[ "$modes" == "legacy legacy" ]]; then
+      assert_eq "prepare, two profiles without a split line: as before" "0 legacy|legacy $RUN|" \
+        "$STATUS $OUT|$MODE_FILE|$ERRORS"
+    else
+      assert_eq "prepare, the running profile and this one are $modes: refused" "1 ||$SECOND" \
+        "$STATUS $OUT|$MODE_FILE|$ERRORS"
+    fi
+  done
+
+  # Both start at the same moment, and neither has a tunnel yet: the lock lets only one through
+  new_start_case "split = true"
+  printf 'lab | vpn.example.com |\nsplit = true\n' >>"$CASE/profiles.conf"
+  set_unit lab activating "$RUN"
+  run_split -- bash -c '
+    "$1" prepare work >"$CASE/work.out" 2>&1 &
+    "$1" prepare lab >"$CASE/lab.out" 2>&1
+    wait
+    states=("$CASE/run"/*/mode)
+    printf "%s\n" "$(<"$CASE/work.out")" "$(<"$CASE/lab.out")" "${#states[@]}"' split-test "$SPLIT"
+  assert_eq "prepare, two profiles at the same moment: one starts" "managed ERROR 1" \
+    "$(sed -E 's/^(ERROR):  the VPN of the profile .* is running, .*/\1/' <<<"$OUT" | LC_ALL=C sort -r | paste -sd' ')"
 }
 
 test_up_legacy() {
@@ -1933,7 +2205,7 @@ $CORP_ROUTES
   remember
   run_split -- "$SPLIT" refresh work
   assert_unchanged "refresh, full: no physical default route" \
-    "ERROR:  no default route outside ppp0: the VPN gateway would be unreachable"
+    "ERROR:  no route to the VPN gateway outside ppp0"
 
   new_up_case ""
   run_split -- "$SPLIT" refresh work
@@ -2146,16 +2418,22 @@ test_edit_attributes
 test_edit_symlink
 test_edit_errors
 test_edit_failures
+test_edit_limits
+test_edit_race
 test_edit_restore
 make_stubs
 test_stubs
 test_split_set
 test_full_set
 test_dns_answers
+test_dns_binding
 test_dns_servers
 test_dns_parallel
 test_transitions
 test_foreign_routes
+test_gateway_hop
+test_exceptions
+test_own_address
 test_gateway_in_tunnel
 test_rollback
 test_rollback_details
@@ -2167,6 +2445,7 @@ test_arguments
 test_find_gateway
 test_prepare
 test_prepare_cleans
+test_prepare_second
 test_up_legacy
 test_up
 test_refresh

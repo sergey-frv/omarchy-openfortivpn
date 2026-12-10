@@ -58,12 +58,11 @@ PROTO=213
 HALVES=(0.0.0.0/1 128.0.0.0/1)
 
 LOCK_TIMEOUT=15   # seconds
-SOURCE_MAX=65536  # bytes of the profile file
 SOURCE_TIMEOUT=5  # seconds
 DNS_TIMEOUT=10    # seconds for all names together
 DNS_PARALLEL=32   # names asked at once
 MAX_ADDRESSES=256 # per name
-MAX_ROUTES=1024
+MAX_ROUTES=2048   # twice PROFILE_ROUTES_MAX: room for the DNS servers and for names with several addresses
 
 # The state file mode, see read_mode
 MODE=""
@@ -164,7 +163,7 @@ read_profile() {
   # corp.example.com could become the valid name corp.example.co
   group="$(id -g -- "$user" 2>&1 9>&-)" || fail "cannot read $path: $group"
   if IFS= read -r -d '' text < <(timeout "$SOURCE_TIMEOUT" setpriv --reuid="$user" --regid="$group" --init-groups \
-    --inh-caps=-all -- head -c "$((SOURCE_MAX + 1))" -- "$path" 2>&1 9>&-); then
+    --inh-caps=-all -- head -c "$((PROFILES_SIZE_MAX + 1))" -- "$path" 2>&1 9>&-); then
     fail "$path holds a NUL byte"
   fi
   wait "$!" || status=$?
@@ -174,8 +173,8 @@ read_profile() {
     text=""
   elif ((status)); then
     fail "cannot read $path: ${text%$'\n'}"
-  elif ((${#text} > SOURCE_MAX)); then
-    fail "$path is longer than $((SOURCE_MAX / 1024)) KiB"
+  elif ((${#text} > PROFILES_SIZE_MAX)); then
+    fail "$path is longer than $((PROFILES_SIZE_MAX / 1024)) KiB"
   fi
 
   status=0
@@ -255,7 +254,7 @@ read_routes() {
 }
 
 # set_hop <line of ip route>: sets HOP to its next hop, "via <address> dev <interface>" or "dev <interface>", or to
-# nothing
+# nothing. An address outside the networks of the interface has onlink after it: without it the kernel refuses the route
 set_hop() {
   local -a words
   local i via="" dev=""
@@ -266,6 +265,7 @@ set_hop() {
     dev) dev="dev ${words[i + 1]}" ;;
     esac
   done
+  [[ -z "$via" || " $1 " != *" onlink "* ]] || via+="onlink "
   HOP="${dev:+$via$dev}"
 }
 
@@ -347,14 +347,23 @@ on_signal() {
 # ────────────────────────────────────────────────────────────────────────────────
 
 # query_name <name> <deadline in SECONDS>: prints the name and the IPv4 addresses the first DNS server with an answer
-# gives. Returns 1 when no server replies. The output of dig also holds aliases and messages
+# gives. Returns 1 when no server replies. The output of dig also holds aliases and messages.
+# The names must not leave through another interface when the tunnel ends meanwhile: dig sends from the address of ppp0,
+# which the kernel refuses without the interface, and a server whose route has gone is not asked.
+# shortcut: a route that moves in the milliseconds between that check and the query is not noticed, as in ask_dns of
+# `fortivpn`; use an option of dig that binds to the interface when it gets one
 query_name() {
   local server left answer status silent=1
   for server in "${DNS_SERVERS[@]}"; do
     left=$(($2 - SECONDS)) status=0
     ((left > 0)) || return 0
+    # No use to ask again: the route comes back with the next refresh
+    [[ "$(ip -4 route get "$server" from "$TUNNEL_IP" 2>/dev/null)" == *" dev $TUNNEL "* ]] || {
+      silent=""
+      continue
+    }
     answer="$(
-      timeout "$left" dig -r "@$server" +short +time=2 +tries=1 -q "$1" -t A 2>/dev/null |
+      timeout "$left" dig -r -b "$TUNNEL_IP" "@$server" +short +time=2 +tries=1 -q "$1" -t A 2>/dev/null |
         grep -m "$MAX_ADDRESSES" -Ex '[0-9]{1,3}(\.[0-9]{1,3}){3}'
       exit "${PIPESTATUS[0]}"
     )" || status=$?
@@ -390,10 +399,15 @@ query_names() {
 # shortcut: a process with several silent names may have no time for the rest, a random first name gives them a turn in
 # a later refresh; raise DNS_PARALLEL when lists of more than 32 names often have many silent ones
 resolve_names() {
-  local deadline=$((SECONDS + DNS_TIMEOUT)) count="${#NAMES[@]}" first i j name line fd
+  local deadline=$((SECONDS + DNS_TIMEOUT)) count="${#NAMES[@]}" first i j name line fd address TUNNEL_IP
   local -a names share fds=() answer
   local -A answers=()
   ((count)) || return 0
+  address="$(ip -4 -o addr show dev "$TUNNEL" 2>&1 9>&-)" || fail "cannot read the address of $TUNNEL: $address"
+  # "7: ppp0    inet 10.0.0.1 peer …"
+  read -r _ _ _ TUNNEL_IP _ <<<"$address"
+  TUNNEL_IP="${TUNNEL_IP%/*}"
+  [[ -n "$TUNNEL_IP" ]] || fail "$TUNNEL has no IPv4 address"
   first=$((RANDOM % count))
   names=("${NAMES[@]:first}" "${NAMES[@]:0:first}")
   for ((i = 0; i < DNS_PARALLEL && i < count; i++)); do
@@ -439,21 +453,24 @@ update_addresses() {
 }
 
 # drop_old_addresses: keeps the list within MAX_ROUTES. Drops the oldest address of each name in turn, but none of the
-# latest answer. WANTED holds the routes of everything else
+# latest answer. WANTED holds the routes of everything else. Names with the same address share its route
 drop_old_addresses() {
-  local name count="${#WANTED[@]}" dropped=1
+  local name address dropped=1
   local -a known
+  local -A users=() # address or prefix -> how many need its route
+  for address in "${!WANTED[@]}"; do users[$address]=1; done
   for name in "${NAMES[@]}"; do
-    read -ra known <<<"${ADDRESSES[$name]}"
-    count=$((count + ${#known[@]}))
+    for address in ${ADDRESSES[$name]}; do users[$address]=$((${users[$address]:-0} + 1)); done
   done
-  while ((count > MAX_ROUTES)) && [[ -n "$dropped" ]]; do
+  while ((${#users[@]} > MAX_ROUTES)) && [[ -n "$dropped" ]]; do
     dropped=""
     for name in "${NAMES[@]}"; do
-      ((count > MAX_ROUTES && ${OLD[$name]} > 0)) || continue
+      ((${#users[@]} > MAX_ROUTES && ${OLD[$name]} > 0)) || continue
       read -ra known <<<"${ADDRESSES[$name]}"
+      address="${known[0]}"
       ADDRESSES[$name]="${known[*]:1}"
-      OLD[$name]=$((${OLD[$name]} - 1)) count=$((count - 1)) dropped=1
+      OLD[$name]=$((${OLD[$name]} - 1)) users[$address]=$((${users[$address]} - 1)) dropped=1
+      ((${users[$address]})) || unset "users[$address]"
     done
   done
 }
@@ -495,6 +512,38 @@ need_route() {
   want_route "$1" "$2" || fail "$1 already has another route: $FOREIGN"
 }
 
+# find_gateway_hop: sets HOP to the next hop of the packets to the VPN gateway outside the tunnel: that of the longest
+# prefix, without the own route. Of the routes of one prefix the kernel lists the one in use first
+find_gateway_hop() {
+  local routes line prefix hop="" length longest=-1
+  routes="$(ip -4 route show match "$GATEWAY" 9>&-)" || fail "cannot read the routes to $GATEWAY"
+  while read -r line; do
+    prefix="${line%% *}" length=32
+    [[ "$prefix" != */* ]] || length="${prefix#*/}"
+    [[ "$prefix" != default ]] || length=0
+    set_hop "$line"
+    # Not the lines "nexthop via …" of a route with several next hops
+    if [[ ("$prefix" == default || "$prefix" == [0-9]*) && "$length" -gt "$longest" && -n "$HOP" &&
+      "$HOP" != *"$TUNNEL_HOP" && " $line " != *" proto $PROTO "* ]]; then
+      hop="$HOP" longest="$length"
+    fi
+  done <<<"$routes"
+  HOP="$hop"
+}
+
+# warn_bypass <subnet of the list>: names the routes of other programs inside the subnet, which win as the longer
+# prefixes. No error: a Docker network in a large subnet must not keep the VPN from connecting
+warn_bypass() {
+  local routes line bypass=""
+  routes="$(ip -4 route show root "$1" 9>&-)" || fail "cannot read the routes inside $1"
+  while read -r line; do
+    set_hop "$line"
+    [[ -z "$line" || "$line" == "$1 "* || "$line" == "nexthop "* || "$HOP" == *"$TUNNEL_HOP" ||
+      " $line " == *" proto $PROTO "* ]] || bypass+=", ${line%% proto *}"
+  done <<<"$routes"
+  [[ -z "$bypass" ]] || warn "a part of $1 has another route and bypasses the VPN: ${bypass#, }"
+}
+
 # check_gateway <address>: fails when the address is reached through the tunnel
 check_gateway() {
   local route
@@ -507,7 +556,7 @@ check_gateway() {
 # route_split: the routes of split = true. The DNS servers come first: a query to them must not leave through the
 # physical interface
 route_split() {
-  local value name address
+  local value name address own
   local -a used
   DNS_SERVERS=()
   read_link dns
@@ -517,14 +566,22 @@ route_split() {
   ((${#NAMES[@]} == 0 || ${#DNS_SERVERS[@]})) ||
     fail "$TUNNEL has no IPv4 DNS server: the names of the list cannot be resolved"
 
-  # At once: until then the lookups of all other names may go to the VPN, and asking for the list takes seconds
+  # At once: until then the lookups of all other names may go to the VPN, and asking for the list takes seconds.
+  # Not so after a full tunnel: its ~. stays as long as the halves do, so lookups and traffic leave the VPN together
   set_link default-route no
   for value in "${DNS_SERVERS[@]}"; do need_route "$value" "$TUNNEL_HOP"; done
   resolve_names
 
+  own="$(ip -4 route show table local type local 9>&-)" || fail "cannot read the addresses of this computer"
   for value in "${LIST[@]}"; do
     check_route "$value"
-    [[ "$ROUTE_KIND" == name ]] || need_route "${value%/32}" "$TUNNEL_HOP"
+    value="${value%/32}"
+    [[ "$ROUTE_KIND" != name && -z "${WANTED[$value]:-}" ]] || continue
+    need_route "$value" "$TUNNEL_HOP"
+    [[ "$value" != */* ]] || warn_bypass "$value"
+    # The kernel looks its own addresses up before any route
+    [[ $'\n'"$own" != *$'\n'"local $value "* ]] ||
+      warn "$value is an address of this computer and does not go through the VPN"
   done
   drop_old_addresses
   for name in "${NAMES[@]}"; do
@@ -544,9 +601,13 @@ route_split() {
 # the packets of the tunnel into the tunnel
 route_full() {
   local half
-  [[ -n "$PHYSICAL_HOP" ]] || fail "no default route outside $TUNNEL: the VPN gateway would be unreachable"
-  need_route "$GATEWAY" "$PHYSICAL_HOP"
+  find_gateway_hop
+  [[ -n "$HOP" ]] || fail "no route to the VPN gateway outside $TUNNEL"
+  need_route "$GATEWAY" "$HOP"
   check_gateway "$GATEWAY"
+  # With onlink the default router may have no route but the default one, and the halves would send the packets to it
+  # into the tunnel
+  [[ "$PHYSICAL_HOP" != *" onlink "* ]] || need_route "$PHYSICAL_GATEWAY" "dev ${PHYSICAL_HOP##* }"
   for half in "${HALVES[@]}"; do need_route "$half" "$TUNNEL_HOP"; done
 }
 
@@ -657,17 +718,28 @@ clean_up() {
   ((${#OWN[@]} == 0)) || fail "cannot remove the routes ${!OWN[*]}"
 }
 
-# prepare: an invalid split or route line or an unreadable profile file stops the start
+# prepare: an invalid split or route line or an unreadable profile file stops the start.
+# So does a second VPN, when one of the two is managed: only the first is on ppp0, and each `up` changes ppp0. `fortivpn
+# up` stops the other one first, but two of them at once or systemctl may start both. Every start comes here under the
+# lock, so one of them sees the state of the other
 cmd_prepare() {
+  local mode=legacy dir
   need_lock
   clean_up "$1"
   read_profile "$1"
-  MODE=legacy
-  [[ -z "$PROFILE_SPLIT" ]] || MODE=managed
-  [[ "$MODE" == legacy || -n "${INVOCATION_ID:-}" ]] || fail "INVOCATION_ID is not set: only systemd may start the VPN"
+  [[ -z "$PROFILE_SPLIT" ]] || mode=managed
+  [[ "$mode" == legacy || -n "${INVOCATION_ID:-}" ]] || fail "INVOCATION_ID is not set: only systemd may start the VPN"
+  # What clean_up has left is running
+  for dir in "$RUN_DIR"/*/; do
+    [[ -d "$dir" ]] || continue
+    dir="${dir%/}" dir="${dir##*/}"
+    read_mode "$dir"
+    [[ "$mode $MODE" == "legacy legacy" ]] || fail \
+      "the VPN of the profile '$dir' is running, disconnect it first: the split tunnel works with one VPN at a time"
+  done
   mkdir -- "$RUN_DIR/$1" 9>&-
-  printf '%s\n' "$MODE ${INVOCATION_ID:-}" >"$RUN_DIR/$1/mode"
-  printf '%s\n' "$MODE"
+  printf '%s\n' "$mode ${INVOCATION_ID:-}" >"$RUN_DIR/$1/mode"
+  printf '%s\n' "$mode"
 }
 
 # use_profile: what the profile file asks for. Without split = true, also when the split line or the whole profile is

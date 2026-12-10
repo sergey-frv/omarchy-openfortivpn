@@ -79,6 +79,8 @@ work-old | vpn-old.example.com:10443/staff |
 - **`split`** and **`route`**: the [split tunnel](#split-tunnel) of the profile above them. `split` is `true` or
   `false` and appears at most once. Each `route` line holds one destination: a name, an IPv4 address or an IPv4 subnet.
 
+The file may be up to 64 KiB long, and a profile may have up to 1024 `route` lines.
+
 You can edit the `split` and `route` lines by hand or leave them to `fortivpn` and the panel, which keep the rest of the
 file as it is. An invalid value in one of these lines keeps the profile from connecting; the error names the line.
 Versions of the plugin before the split tunnel do not accept these lines: delete them before you go back to such a
@@ -263,8 +265,12 @@ When the name is in the list already, but has just got a new address, `check` su
 it looks the addresses up at once.
 
 `check` takes a name, an IPv4 address, `host:port` or a URL. The port is 443 unless you give one, or 80 for `http://`.
-It needs a connected tunnel, works in the full tunnel too, and changes nothing. The exit code is 0 when the connection
-succeeds and 1 otherwise.
+It needs a connected tunnel, works in the full tunnel too, and changes nothing. In the full tunnel it suggests no change
+of the list, because the list is not used there. The exit code is 0 when the connection succeeds and 1 otherwise.
+`--profile <profile>` makes `check` refuse to run while another profile is connected.
+
+When the VPN has several DNS servers, `check` asks them in turn until one has an IPv4 address for the name, as the split
+tunnel does. If an earlier server answered without an address, `check` warns about it: applications may get that answer.
 
 For scripts, `--json` prints `{"target", "host", "port", "dns": {"status", "servers", "addresses"},
 "tcp": {"ok", "address", "error"}, "path", "listed", "fix"}`:
@@ -273,7 +279,8 @@ For scripts, `--json` prints `{"target", "host", "port", "dns": {"status", "serv
 - `path` is `vpn`, `direct`, or `null` when there is no address.
 - `listed` is `false` when the split tunnel is on and its list does not cover the name, and `null` for an IPv4 address
   or without the split tunnel.
-- `fix` is what makes applications use the VPN: `add` the name to the list, `apply` the list again, or `null`.
+- `fix` is what makes applications use the VPN: `add` the name to the list, `apply` the list again, or `null`, also
+  when the split tunnel is off.
 
 With exit code 1 and an empty output there is no result, and stderr holds the reason.
 
@@ -300,8 +307,8 @@ another one with `--profile <profile>`.
 A change is applied as a whole or not at all. When the tunnel cannot take it, the command prints the reason and leaves
 the profile file and the routes as they were. This happens, for example, when another program, such as Docker, already
 has a route for the same subnet, or when a subnet covers the VPN gateway or your router.
-When only a name has no address, or another program has a route for its address, the change is made and the command
-prints a warning.
+When only a name has no address, or another program has a route for its address or for a part of a listed subnet, the
+change is made and the command prints a warning.
 
 `routes list --json` prints `{"profile", "split", "pending", "routes": [{"value", "kind", "addresses"}]}`. `pending` is
 `""` when the tunnel follows the file, `"apply"` when the file still has to be applied, or `"reconnect"`. `kind` is
@@ -329,7 +336,18 @@ check.
 - **Overlapping networks.** The list is checked against the routes of the machine only when it is applied. If the local
   network or Docker uses the same subnet as an entry, or an entry covers the VPN gateway or your router, the VPN does
   not connect, and `fortivpn status` shows the reason. Remove the entry with `fortivpn routes remove`, or turn the split
-  tunnel off, and connect again.
+  tunnel off, and connect again. If they use only a part of a listed subnet, the VPN connects, but that part stays
+  outside it. `fortivpn routes add` warns about this when the profile is connected, and `fortivpn check` shows
+  `Route now: direct` for such an address.
+- **Addresses of your own computer.** Traffic to them never leaves the computer, also when the list names one of them.
+  `fortivpn routes add` warns about such an address when the profile is connected.
+- **One VPN at a time.** `fortivpn up` stops any other tunnel first. If another profile is connecting or connected all
+  the same, for example after `systemctl start`, a profile with a `split` line does not connect, and neither does any
+  other profile next to it. `fortivpn status` or `fortivpn log <profile>` names the running one.
+- **Networks with the same DNS domain.** When the Wi-Fi or another network sets a listed name as its own DNS domain, its
+  DNS servers are asked for the names in this domain too, at the same time as those of the VPN, and the first successful
+  answer counts. With a subdomain of a listed name, only that network is asked for the names in the subdomain. In the
+  full tunnel, only that network is asked in both cases. `resolvectl domain` shows the domains of all networks.
 - **Open connections.** When a change moves an address into or out of the VPN, connections already open to it break.
   Open them again.
 - **Without the VPN.** When the tunnel is down, listed destinations are not blocked: traffic to them goes out directly.

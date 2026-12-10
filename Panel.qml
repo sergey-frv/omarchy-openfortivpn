@@ -173,7 +173,7 @@ Panel {
   }
 
   function checkTyped() {
-    if (checkable && !vpn.changing) vpn.checkAddress(screen.field.text)
+    if (checkable && !vpn.changing) vpn.checkAddress(screenProfile, screen.field.text)
   }
 
   function removeCursorRoute() {
@@ -278,7 +278,7 @@ Panel {
     readonly property string checkError: ""
     function showRoutes(name) {}
     function changeRoutes(name, action, value) { return false }
-    function checkAddress(text) { return false }
+    function checkAddress(name, text) { return false }
     function clearCheck() {}
   }
 

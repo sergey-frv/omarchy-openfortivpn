@@ -581,7 +581,7 @@ test_full_repair() {
   remember
   run_split refresh
   assert_eq "refresh without a physical network: fails and changes nothing" \
-    "1 ERROR:  no default route outside ppp0: the VPN gateway would be unreachable $BEFORE" "$STATUS $OUT $(observe)"
+    "1 ERROR:  no route to the VPN gateway outside ppp0 $BEFORE" "$STATUS $OUT $(observe)"
   ip link set phys0 up
   ip route add default via "$ROUTER" dev phys0 proto dhcp metric 600
   CONNECTED="$(foreign_routes)"
@@ -589,6 +589,86 @@ test_full_repair() {
   assert_set "refresh after the physical network is back" "$FULL_ROUTES" "$FULL_DNS"
   assert_connected "refresh after the physical network is back"
   disconnect "full"
+}
+
+# The gateway is behind another router than the rest of the internet, and the usual router does not know the way
+test_gateway_behind_other_router() {
+  local original="$ORIGINAL" routes="${FULL_ROUTES/$ROUTER/$NEIGHBOUR}"
+  ip route add 203.0.113.0/24 via "$NEIGHBOUR" dev phys0 proto static
+  ORIGINAL="$(all_routes)"
+  connect "$FULL"
+  assert_set "the gateway behind another router" "$routes" "$FULL_DNS"
+  ip route del 203.0.113.0/24
+  ip route add 203.0.113.0/28 via "$NEIGHBOUR" dev phys0 proto static
+  CONNECTED="$(foreign_routes)"
+  run_split refresh
+  assert_set "the gateway behind another router, refresh" "$routes" "$FULL_DNS"
+  assert_connected "the gateway behind another router"
+  ip route del 203.0.113.0/28
+  ip route add 203.0.113.0/24 via "$NEIGHBOUR" dev phys0 proto static
+  disconnect "the gateway behind another router"
+  ip route del 203.0.113.0/24
+  ORIGINAL="$original"
+}
+
+# The address of the machine has no network, so the router is not in one either: the kernel takes it only with onlink
+test_onlink_router() {
+  local original="$ORIGINAL" routes="$FULL_ROUTES onlink
+$ROUTER dev phys0 scope link"
+  ip addr del 192.0.2.2/24 dev phys0
+  ip addr add 192.0.2.2/32 dev phys0
+  ip route add default via "$ROUTER" dev phys0 proto dhcp metric 600 onlink
+  ORIGINAL="$(all_routes)"
+  connect "$FULL"
+  assert_set "a router outside the networks" "$routes" "$FULL_DNS"
+  assert_ways "a router outside the networks" "$INTERNET=vpn" "$ROUTER=physical"
+  assert_connected "a router outside the networks"
+  run_split refresh
+  assert_set "a router outside the networks, refresh" "$routes" "$FULL_DNS"
+  remember
+  apply "$LIST"$'\nroute = 203.0.113.0/24'
+  assert_rolled_back "a router outside the networks: a change is undone" "$GATEWAY would be reached through ppp0"
+
+  ip route change default via "$NEIGHBOUR" dev phys0 proto dhcp metric 600 onlink
+  CONNECTED="$(foreign_routes)"
+  run_split refresh
+  assert_set "another router outside the networks" "${routes//$ROUTER/$NEIGHBOUR}" "$FULL_DNS"
+  assert_connected "another router outside the networks"
+  ip route change default via "$ROUTER" dev phys0 proto dhcp metric 600 onlink
+
+  ip route add 203.0.113.0/28 via "$NEIGHBOUR" dev phys0 proto static onlink
+  CONNECTED="$(foreign_routes)"
+  run_split refresh
+  assert_set "a router outside the networks, the gateway behind another one" \
+    "${FULL_ROUTES/$ROUTER/$NEIGHBOUR} onlink
+$ROUTER dev phys0 scope link" "$FULL_DNS"
+  assert_ways "a router outside the networks, the gateway behind another one" "$INTERNET=vpn" "$ROUTER=physical"
+  assert_connected "a router outside the networks, the gateway behind another one"
+  ip route del 203.0.113.0/28
+
+  CONNECTED="$(foreign_routes)"
+  apply "$LIST"
+  assert_set "a router outside the networks, full to split" "$LIST_ROUTES" "$LIST_DNS"
+  disconnect "a router outside the networks"
+
+  ip addr del 192.0.2.2/32 dev phys0
+  ip addr add 192.0.2.2/24 dev phys0
+  ip route add default via "$ROUTER" dev phys0 proto dhcp metric 600
+  ORIGINAL="$original"
+}
+
+# A Docker network, for example, inside a subnet of the list
+test_exception() {
+  local original="$ORIGINAL"
+  ip route add 10.1.5.0/24 via "$NEIGHBOUR" dev phys0 proto static
+  ORIGINAL="$(all_routes)"
+  connect "$LIST"
+  assert_set "a foreign route inside a subnet" "$LIST_ROUTES" "$LIST_DNS" \
+    "WARN:   a part of 10.1.0.0/16 has another route and bypasses the VPN: 10.1.5.0/24 via $NEIGHBOUR dev phys0"
+  assert_ways "a foreign route inside a subnet" 10.1.5.1=physical "$SUBNET_HOST=vpn"
+  disconnect "a foreign route inside a subnet"
+  ip route del 10.1.5.0/24
+  ORIGINAL="$original"
 }
 
 test_cleanup() {
@@ -849,6 +929,53 @@ test_check_without_ppp0() {
   done
 }
 
+# lose_at_dig <command>: dig runs the command before its first query, sets CHECK_PATH
+lose_at_dig() {
+  rm -rf "$TMP/lose"
+  mkdir "$TMP/lose"
+  printf '#!/bin/bash\nif mkdir %q 2>/dev/null; then %s; fi\nexec %q "$@"\n' "$TMP/lose/done" "$1" "$(command -v dig)" \
+    >"$TMP/lose/dig"
+  chmod +x "$TMP/lose/dig"
+  CHECK_PATH="$TMP/lose:$PATH"
+}
+
+# The names of the list must not reach the physical side when the tunnel ends while refresh asks for them
+test_refresh_loses_dns() {
+  local silent=10.1.0.66 when
+  for when in "before the query" "during the query" "before the query, only the route"; do
+    connect "$LIST"
+    CHECK_PATH="$PATH"
+    case "$when" in
+    "before the query") lose_at_dig "ip link del ppp0" ;;
+    "during the query")
+      in_side "$VPN" ip route add table local blackhole "$silent"
+      printf '%s\n' "$silent $VPN_DNS" >"$TMP/link/dns"
+      take_packets
+      lose_after "$silent"
+      ;;
+    *)
+      # The first server is silent, the second is asked when its route has gone
+      in_side "$VPN" ip route add table local blackhole "$silent"
+      printf '%s\n' "$silent $VPN_DNS" >"$TMP/link/dns"
+      lose_at_dig "ip route del $VPN_DNS"
+      ;;
+    esac
+    take_packets
+    PATH="$CHECK_PATH" run_split refresh
+    CHECK_PATH=""
+    if [[ "$when" == *route ]]; then
+      assert_eq "ppp0 lost, $when: refresh goes on with the known addresses" "0 " "$STATUS $OUT"
+    else
+      wait "${LOSER:-}" 2>/dev/null
+      assert_eq "ppp0 lost, $when: refresh fails" 1 "$STATUS"
+      assert_contains "ppp0 lost, $when: refresh names the reason" "ERROR:  " "$OUT"
+    fi
+    take_packets
+    assert_private "ppp0 lost, $when"
+    disconnect "ppp0 lost, $when"
+  done
+}
+
 # ────────────────────────────────────────────────────────────────────────────────
 
 if [[ "${1:-}" != --inside ]]; then
@@ -865,10 +992,14 @@ test_guards
 test_split
 test_transitions
 test_full_repair
+test_gateway_behind_other_router
+test_onlink_router
+test_exception
 test_cleanup
 test_rollback
 test_check
 test_check_without_ppp0
+test_refresh_loses_dns
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 ((failed == 0))

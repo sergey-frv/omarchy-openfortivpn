@@ -43,6 +43,9 @@ shopt -u nullglob
 # The reverse order of install.sh. The polkit rule first: it is safe only while the units exist, see the rule.
 # rules.d is not readable by the user: the rule is removed without a check
 sudo rm -f /etc/polkit-1/rules.d/50-openfortivpn.rules
+# polkit notices the change by itself, but the reload ends only when the rule is gone. A polkit without it or one that
+# does not run is no error
+sudo systemctl reload polkit 2>/dev/null || true
 sudo rm -f "$DROPIN_DIR/saml.conf"
 if [[ -d $DROPIN_DIR ]]; then
   sudo rmdir --ignore-fail-on-non-empty "$DROPIN_DIR"

@@ -1271,7 +1271,7 @@ test_wrapper_paths_match() {
 }
 
 # The programs of /usr/bin install.sh and uninstall.sh may really run: all they change is in the temporary HOME
-SCRIPT_PROGRAMS=(awk basename bash cmp date dirname head id ln mkdir mktemp mv rm sleep)
+SCRIPT_PROGRAMS=(awk basename bash cmp date dirname head id ln mkdir mktemp mv rm sleep stat)
 
 # link_programs <directory> <program>...: links to programs of /usr/bin
 link_programs() {
@@ -1548,6 +1548,27 @@ test_install_profiles() {
   assert_eq "install.sh with a bad route: exits 1" 1 "$STATUS"
   assert_contains "install.sh with a bad route: names the file, the line and the reason" "$message" "$OUT"
   assert_eq "install.sh with a bad route: installs nothing" "" "$(grep '^sudo' <<<"$LOG")"
+
+  # The root script refuses a longer file, also for a profile without a split line: nothing would connect
+  printf -v file '%*s' 65536 ""
+  file=$'test-full | vpn.example.com |\n#'"${file// /x}"
+  script_case install.sh "" "${file:0:65535}"
+  assert_eq "install.sh with a profile file of 64 KiB: exits 0" 0 "$STATUS"
+  run_installed prepare test-full
+  assert_eq "install.sh with a profile file of 64 KiB: the installed script accepts it" "0 legacy" "$STATUS $OUT"
+  script_case install.sh "" "${file:0:65534}é"
+  assert_eq "install.sh with a longer profile file: exits 1" 1 "$STATUS"
+  assert_contains "install.sh with a longer profile file: says why" \
+    "openfortivpn-profiles.conf is longer than 64 KiB, the limit of the file" "$OUT"
+  assert_eq "install.sh with a longer profile file: installs nothing" "" "$(grep '^sudo' <<<"$LOG")"
+
+  # It refuses a NUL byte too, which bash skips when it reads a line
+  script_setup "" $'test-split | 192.0.2.1 |\nsplit = true'
+  sed -i 's/tr/&\x00/' "$SCRIPT_HOME/.config/openfortivpn-profiles.conf"
+  script_run install.sh
+  assert_eq "install.sh with a NUL byte in the profile file: exits 1, installs nothing" "1 " \
+    "$STATUS $(grep '^sudo' <<<"$LOG")"
+  assert_contains "install.sh with a NUL byte in the profile file: says why" "openfortivpn-profiles.conf holds a NUL byte" "$OUT"
 }
 
 test_install_missing_file() {
@@ -1657,8 +1678,8 @@ test_interrupted() {
     "$(interrupted install.sh setup_new)"
   assert_eq "upgrade stopped at any call: profiles without split connect, uninstall.sh removes everything" 12 \
     "$(interrupted install.sh setup_upgrade)"
-  # 2 profiles, 8 files of system/, split-source, the directories of the drop-in and of the state, 2 calls of systemctl
-  assert_eq "uninstall.sh stopped at any call: no file needs a removed one, a rerun removes the rest" 15 \
+  # 2 profiles, 8 files of system/, split-source, the directories of the drop-in and of the state, 3 calls of systemctl
+  assert_eq "uninstall.sh stopped at any call: no file needs a removed one, a rerun removes the rest" 16 \
     "$(interrupted uninstall.sh setup_installed)"
 }
 
@@ -1687,6 +1708,8 @@ test_uninstall() {
   else
     fail "uninstall.sh stops the tunnel before it removes anything: the stop needs the files" "calls: $LOG"
   fi
+  assert_contains "uninstall.sh waits until polkit has dropped the rule, the units are still there" \
+    $'sudo rm -f /etc/polkit-1/rules.d/50-openfortivpn.rules\nsudo systemctl reload polkit\n' "$LOG"
   assert_contains "uninstall.sh forgets the failed units" \
     $'sudo systemctl daemon-reload\nsudo systemctl reset-failed openfortivpn@* openfortivpn-split*' "$LOG"
 }
@@ -2776,7 +2799,7 @@ END
 }
 
 test_check_arguments() {
-  local usage="Usage: fortivpn check <name, IPv4 address, host:port or URL> [--json]"
+  local usage="Usage: fortivpn check [--profile <profile>] <name, IPv4 address, host:port or URL> [--json]"
   check_setup
   check
   check_fails "check without an address" "$usage"
@@ -2784,8 +2807,6 @@ test_check_arguments() {
   check_fails "check with two addresses" "$usage"
   check --force a.example.com
   check_fails "check with an unknown option" "Unknown option '--force'"
-  check --profile lab a.example.com
-  check_fails "check has no profile: it uses the tunnel that is up" "Unknown option '--profile'"
   check --json -- --json
   check_fails "a value after -- is not an option" "$CHECK_EXPECTED"
   run_case usage
@@ -2859,7 +2880,7 @@ Add it to the list: fortivpn routes add --profile lab 10.2.0.10" "$STATUS $OUT$E
 
 # What the applied list and the profile file mean for a name
 test_check_list() {
-  local add="Add it to the list: fortivpn routes add --profile lab"
+  local mode host add="Add it to the list: fortivpn routes add --profile lab"
   local apply="It is in the list already, apply the list again: fortivpn routes apply --profile lab"
   check_setup
   answer git.example.com NOERROR 10.0.0.10
@@ -2904,7 +2925,20 @@ $apply" "$STATUS$ERR $(tail -n 2 <<<"$OUT")"
   check --json corp.example.com
   assert_eq "check, the file has the name, the tunnel does not" "false apply" "$(jq -r '"\(.listed) \(.fix)"' <<<"$OUT")"
 
-  # No list in use: DNS of every name goes through the VPN
+  # No list in use. A direct route belongs to another network: neither adding nor applying would change it
+  for mode in "managed run-1" "legacy run-1"; do
+    tunnel lab active "$mode" "split false"
+    for host in corp.example.com git.example.com 10.2.0.10; do
+      check --json "$host"
+      assert_eq "check of $host, direct with a full tunnel, ${mode% *}: nothing to offer" "direct null null" \
+        "$(jq -r '"\(.path) \(.listed) \(.fix)"' <<<"$OUT")"
+      check "$host"
+      assert_eq "check of $host as text, direct with a full tunnel, ${mode% *}" "Route now: direct, not through the VPN" \
+        "$(tail -n 1 <<<"$OUT")"
+    done
+  done
+
+  # DNS of every name goes through the VPN
   : >"$SCRIPT_DIR/direct"
   tunnel lab active "managed run-1" "split false"
   check_git
@@ -2928,12 +2962,13 @@ test_check_invalid_file() {
 
 test_check_dns() {
   local empty='"servers":["10.0.0.53","10.0.0.54"],"addresses":[]},"tcp":{"ok":false,"address":null,"error":"No address to connect to"},"path":null,"listed":false,"fix":null}'
+  local status
   check_setup
   answer git.example.com NXDOMAIN
   check_git
   assert_eq "check, NXDOMAIN" \
     '1 {"target":"git.example.com:443","host":"git.example.com","port":443,"dns":{"status":"NXDOMAIN",'"$empty" "$STATUS $OUT$ERR"
-  assert_eq "check, NXDOMAIN: an answer, the second server is not asked, nothing is connected" 1 "$(wc -l <<<"$SENT")"
+  assert_eq "check, NXDOMAIN: both servers are asked, nothing is connected" 2 "$(wc -l <<<"$SENT")"
   check git.example.com
   assert_eq "check as text, NXDOMAIN" $'1 git.example.com:443\nDNS of the VPN: NXDOMAIN' "$STATUS $OUT$ERR"
 
@@ -2968,6 +3003,23 @@ applications may use them, and then they bypass the VPN" "$STATUS $ERR"
   rm "$SCRIPT_DIR/dns/10.0.0.54/git.example.com.A"
   check_git
   assert_eq "check, one DNS server fails, the other is silent" "1 SERVFAIL" "$STATUS$ERR $(jq -r .dns.status <<<"$OUT")"
+
+  # As openfortivpn-split: the first server with an address counts. Applications may ask the other one
+  for status in NXDOMAIN NOERROR; do
+    answer git.example.com "$status"
+    printf '%s\n' NOERROR 10.2.0.10 >"$SCRIPT_DIR/dns/10.0.0.54/git.example.com.A"
+    check_git
+    assert_eq "check, $status without an address, the second DNS server has one" "0 NOERROR 10.2.0.10 vpn Warning: the \
+VPN DNS server 10.0.0.53 has no IPv4 address for git.example.com, 10.0.0.54 has one: applications may not get it" \
+      "$STATUS $(jq -r '"\(.dns.status) \(.dns.addresses[]) \(.path)"' <<<"$OUT") $ERR"
+    echo SERVFAIL >"$SCRIPT_DIR/dns/10.0.0.54/git.example.com.A"
+    check_git
+    assert_eq "check, $status without an address, the second DNS server fails: the first answer counts" "1 $status" \
+      "$STATUS$ERR $(jq -r .dns.status <<<"$OUT")"
+  done
+  printf '%s\n' NOERROR 2001:db8::1 >"$SCRIPT_DIR/dns/10.0.0.53/git.example.com.AAAA"
+  check_git
+  assert_contains "check, only an IPv6 address: the server that gave the answer is asked" "also has IPv6 addresses" "$ERR"
 
   STUB_ENV=(DNS="")
   check_git
@@ -3023,6 +3075,16 @@ test_check_tunnel() {
     check_fails "check while the VPN is $state" "VPN is not connected"
     assert_eq "check while the VPN is $state: nothing is sent" "" "$SENT"
   done
+  # Another profile has another network, which must not learn the name
+  tunnel_lab
+  check --profile lab git.example.com
+  assert_eq "check --profile with the connected profile" 0 "$STATUS"
+  for state in work nope ""; do
+    check --json --profile "$state" -- git.example.com
+    check_fails "check --profile '$state' while lab is connected" "The connected profile is 'lab', not '$state'"
+    assert_eq "check --profile '$state' while lab is connected: nothing is sent" "" "$SENT"
+  done
+
   tunnel "" ""
   check 10.2.0.10
   check_fails "check without a tunnel" "VPN is not connected"

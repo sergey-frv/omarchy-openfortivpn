@@ -1074,12 +1074,13 @@ ask_dns() {
 }
 
 # resolve_host: sets SERVERS to the IPv4 DNS servers of the VPN, HOST_STATUS to the status of their answer for HOST and
-# ADDRESSES to its addresses as they are; HAS_IPV6 is 1 when it has IPv6 addresses too. The next server is asked only
-# when one does not know: NXDOMAIN is an answer
+# ADDRESSES to its addresses as they are; HAS_IPV6 is 1 when it has IPv6 addresses too. As in openfortivpn-split, the
+# answer is that of the first server with an address, also after NXDOMAIN; without one the first NXDOMAIN or NOERROR
+# counts. DNS_WARNING is for the case that the servers disagree: applications get the answer of only one of them
 resolve_host() {
-  local server output
+  local server answered="" output
   local -a words
-  SERVERS=() HOST_STATUS=TIMEOUT ADDRESSES=() HAS_IPV6=""
+  SERVERS=() HOST_STATUS=TIMEOUT ADDRESSES=() HAS_IPV6="" DNS_WARNING=""
   command -v dig >/dev/null || error "dig is missing, install the package bind"
   output="$(resolvectl dns "$TUNNEL" 2>/dev/null)" || true
   # "Link 7 (ppp0): <server> <server>", broken at 80 characters
@@ -1091,13 +1092,19 @@ resolve_host() {
 
   for server in "${SERVERS[@]}"; do
     ask_dns "$server" A
-    [[ "$DNS_STATUS" == TIMEOUT ]] || HOST_STATUS="$DNS_STATUS"
-    [[ "$DNS_STATUS" != NOERROR && "$DNS_STATUS" != NXDOMAIN ]] || break
+    if ((${#ANSWER[@]})); then
+      [[ -z "$answered" ]] || DNS_WARNING="the VPN DNS server $answered has no IPv4 address for $HOST, $server has one:\
+ applications may not get it"
+      HOST_STATUS="$DNS_STATUS" ADDRESSES=("${ANSWER[@]}") answered="$server"
+      break
+    elif [[ -z "$answered" && "$DNS_STATUS" != TIMEOUT ]]; then
+      HOST_STATUS="$DNS_STATUS"
+      [[ "$DNS_STATUS" != NOERROR && "$DNS_STATUS" != NXDOMAIN ]] || answered="$server"
+    fi
   done
-  ADDRESSES=("${ANSWER[@]}")
 
   if [[ "$HOST_STATUS" == NOERROR ]]; then
-    ask_dns "$server" AAAA
+    ask_dns "$answered" AAAA
     ((${#ANSWER[@]} == 0)) || HAS_IPV6=1
   fi
 }
@@ -1121,17 +1128,19 @@ try_tcp() {
   return 1
 }
 
-# read_list <profile>: sets LISTED to what the list of the connected tunnel means for DNS: true when it holds HOST or a
-# parent domain, so that applications ask the DNS of the VPN for the name, false when not, empty without a list and for
-# an address. IN_FILE is 1 when the profile file holds HOST itself
+# read_list <profile>: sets LIST_USED to 1 when the split tunnel is on, so that a change of the list moves traffic, and
+# LISTED to what the list then means for DNS: true when it holds HOST or a parent domain, so that applications ask the
+# DNS of the VPN for the name, false when not, empty without a list and for an address. IN_FILE is 1 when the profile
+# file holds HOST itself
 read_list() {
   local value
   # profile_settings sets it too
   local ROUTE_KIND="$ROUTE_KIND"
-  LISTED="" IN_FILE=""
-  if [[ "$ROUTE_KIND" == name ]]; then
-    read_tunnel "$1"
-    if [[ "$TUNNEL_MODE" == managed ]] && read_applied "$1" && [[ "$APPLIED_SPLIT" == true ]]; then
+  LIST_USED="" LISTED="" IN_FILE=""
+  read_tunnel "$1"
+  if [[ "$TUNNEL_MODE" == managed ]] && read_applied "$1" && [[ "$APPLIED_SPLIT" == true ]]; then
+    LIST_USED=1
+    if [[ "$ROUTE_KIND" == name ]]; then
       LISTED=false
       for value in "${APPLIED_ROUTES[@]}"; do [[ ".$HOST" != *".$value" ]] || LISTED=true; done
     fi
@@ -1186,21 +1195,24 @@ print_check() {
 }
 
 cmd_check() {
-  local unit state address path="" fix=""
+  local unit state profile address path="" fix=""
   local -a usable=()
   parse_args --json -- "$@"
-  [[ -z "${OPT_PROFILE+set}" ]] || error "Unknown option '--profile'"
-  ((${#ARGS[@]} == 1)) || error "Usage: fortivpn check <name, IPv4 address, host:port or URL> [--json]"
+  ((${#ARGS[@]} == 1)) ||
+    error "Usage: fortivpn check [--profile <profile>] <name, IPv4 address, host:port or URL> [--json]"
   load_profiles_lib
   check_target "${ARGS[0]}"
 
   read -r unit state <<<"$(current_instance)"
   TUNNEL_IP="$(tunnel_ip)"
   [[ "$state" == active && -n "$TUNNEL_IP" ]] || error "VPN is not connected"
+  profile="$(profile_of "$unit")"
+  # The panel may not know yet that another profile has connected, whose DNS servers must not get the name
+  [[ "${OPT_PROFILE-$profile}" == "$profile" ]] || error "The connected profile is '$profile', not '$OPT_PROFILE'"
 
-  read_list "$(profile_of "$unit")"
+  read_list "$profile"
   if [[ "$ROUTE_KIND" == address ]]; then
-    SERVERS=() HOST_STATUS="" ADDRESSES=() HAS_IPV6=""
+    SERVERS=() HOST_STATUS="" ADDRESSES=() HAS_IPV6="" DNS_WARNING=""
     usable=("$HOST")
   else
     resolve_host
@@ -1215,8 +1227,9 @@ cmd_check() {
     path=vpn
     through_vpn "$address" || { path=direct; break; }
   done
-  # What makes applications use the VPN for it. Adding what the file already holds would change nothing
-  if [[ "$path" == direct || ("$path" == vpn && "$LISTED" == false) ]]; then
+  # What makes applications use the VPN for it. Adding what the file already holds would change nothing, and without
+  # the split tunnel the list is not used
+  if [[ -n "$LIST_USED" && ("$path" == direct || ("$path" == vpn && "$LISTED" == false)) ]]; then
     fix=add
     [[ -z "$IN_FILE" ]] || fix=apply
   fi
@@ -1231,8 +1244,9 @@ cmd_check() {
   # Without ppp0 the connections fail and the routes are others
   require_tunnel
 
+  [[ -z "$DNS_WARNING" ]] || warn "$DNS_WARNING"
   [[ -z "$HAS_IPV6" ]] || warn "$HOST also has IPv6 addresses: applications may use them, and then they bypass the VPN"
-  print_check "$(profile_of "$unit")" "$address" "$path" "$fix"
+  print_check "$profile" "$address" "$path" "$fix"
   [[ -z "$TCP_ERROR" ]] || exit 1
 }
 
@@ -1275,7 +1289,8 @@ while \`up\` waits in the foreground. Alternatively forward port $SAML_PORT from
 ssh -L $SAML_PORT:127.0.0.1:$SAML_PORT <this host>
 
 \`routes\` and \`split\` take --profile <profile>; without it, they mean the connected
-profile, else the only one, or a choice on a terminal. They change
+profile, else the only one, or a choice on a terminal. \`check\` takes it too, and then
+refuses to run while another profile is connected. \`routes\` and \`split\` change
 $PROFILES_FILE
 and apply it to the connected tunnel. A change the tunnel refuses is undone. A profile
 that had no split line when it connected needs a reconnect.

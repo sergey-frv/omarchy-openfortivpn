@@ -9,10 +9,12 @@
 var STATES = ["down", "connecting", "up", "failed"]
 var MODES = ["full", "split"]
 var MAX_RAW = 65536
-// A split tunnel list: a profile file of 64 KiB as JSON, with the addresses
-// of the names.
-var MAX_ROUTES_RAW = 524288
-var MAX_ROUTES = 1024  // the limit of openfortivpn-split
+var MAX_ROUTES = 1024  // PROFILE_ROUTES_MAX of openfortivpn-profiles.sh
+// A split tunnel list as JSON: the profile file, 64 KiB at most, and for each
+// route 256 addresses (MAX_ADDRESSES of openfortivpn-split) of up to 18
+// characters and 64 characters of keys. Names may share their addresses, so
+// the limit for the routes in the kernel does not bound it.
+var MAX_ROUTES_RAW = 65536 + MAX_ROUTES * (256 * 18 + 64)
 var MAX_PROFILE = 64
 var MAX_PROFILES = 100
 var MAX_MESSAGE = 300
@@ -350,10 +352,12 @@ function typedTarget(text) {
   return (prefix + host.substring(host.lastIndexOf("@") + 1)).substring(0, MAX_TARGET)
 }
 
-// argv of `fortivpn check` for typed text; [] for blank text.
-function checkArgv(cli, text) {
-  if (!cli || typeof text !== "string" || text.trim() === "") return []
-  return [cli, "check", "--json", "--", typedTarget(text)]
+// argv of `fortivpn check` for typed text, which fails when another profile is
+// connected by then; [] for blank text.
+function checkArgv(cli, profile, text) {
+  var name = validProfile(profile)
+  if (!cli || name === "" || typeof text !== "string" || text.trim() === "") return []
+  return [cli, "check", "--profile", name, "--json", "--", typedTarget(text)]
 }
 
 // argv that prints the split tunnel list of a profile, see parseRoutes.
@@ -649,10 +653,11 @@ function tunnelMode(tracker) {
   return tracker && tracker.last && tracker.last.state === "up" ? (tracker.last.mode || "") : ""
 }
 
-// Whether two good statuses in a row tell of one tunnel that is up. What was
-// found out through the tunnel is of no use in another one.
+// Whether two good statuses in a row tell of one tunnel that is up, and not of
+// a reconnect between them. What was found out through the tunnel is of no use
+// in another one.
 function sameTunnel(last, next) {
-  return !!last && last.state === "up" && next.state === "up" && last.profile === next.profile
+  return !!last && last.state === "up" && next.state === "up" && last.profile === next.profile && last.since === next.since
 }
 
 function displayMessage(tracker) {

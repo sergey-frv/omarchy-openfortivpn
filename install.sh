@@ -63,10 +63,15 @@ omarchy pkg add openfortivpn bind
 # Profiles are read before anything is changed: an invalid line stops the install
 PROFILES_NAMES=()
 if [[ -f $PROFILES_FILE ]]; then
+  # The root script refuses a longer file, and then no profile connects
+  (($(stat -Lc %s -- "$PROFILES_FILE") <= PROFILES_SIZE_MAX)) ||
+    fail "$PROFILES_FILE is longer than $((PROFILES_SIZE_MAX / 1024)) KiB, the limit of the file"
   error=""
   profiles_parse <"$PROFILES_FILE" || error=${PROFILES_ERROR:- cannot be read}
   for message in "${PROFILES_WARNINGS[@]}"; do warn "$PROFILES_FILE:$message"; done
   [[ -z $error ]] || fail "$PROFILES_FILE:$error"
+  # It refuses a NUL byte as well, which bash has skipped in the lines above
+  ! IFS= read -r -d '' _ <"$PROFILES_FILE" || fail "$PROFILES_FILE holds a NUL byte"
 else
   warn "$PROFILES_FILE not found: no profiles are generated, existing ones are kept"
   warn "format: name | host:port[/realm] |"

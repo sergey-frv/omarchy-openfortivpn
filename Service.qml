@@ -215,11 +215,12 @@ Item {
   }
 
   // Asks the DNS of the VPN for the typed name, address or URL and connects
-  // to it through the VPN; changes nothing. False when nothing was started:
-  // blank text, or another check is running (clearCheck() ends it).
-  function checkAddress(text) {
+  // to it through the VPN of the profile; changes nothing. False when nothing
+  // was started: blank text, or another check is running (clearCheck() ends
+  // it).
+  function checkAddress(name, text) {
     if (!root.installed || vpnCheckProcess.running) return false
-    var argv = Model.checkArgv(root.cliPath, text)
+    var argv = Model.checkArgv(root.cliPath, name, text)
     if (argv.length === 0) return false
     root.checkResult = null
     root.checkError = ""

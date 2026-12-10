@@ -48,6 +48,10 @@ ROUTE_LABEL_RE="[$ASCII_LOWER$ASCII_DIGITS]([$ASCII_LOWER$ASCII_DIGITS-]{0,61}[$
 ROUTE_NAME_RE="^($ROUTE_LABEL_RE\\.)+$ROUTE_LABEL_RE\$"
 ROUTE_NAME_MAX=253 # the longest name DNS can carry
 
+# The root script refuses a longer file. Model.js has the number of routes too
+PROFILES_SIZE_MAX=65536 # bytes
+PROFILE_ROUTES_MAX=1024 # route lines of one profile
+
 # profiles_trim <text>: sets TRIMMED to the text without the whitespace around it. A regex and not the usual
 # ${1%%[![:space:]]*}: that one takes 20 s for a line of 64 KiB. Called with LC_ALL=C, which makes any byte a character
 profiles_trim() {
@@ -133,6 +137,8 @@ check_route() {
 profiles_setting() {
   if [[ "$2" == route ]]; then
     check_route "$3" || profiles_error "$1" "$ROUTE_ERROR" || return 1
+    ((${#PROFILE_ROUTES[@]} < PROFILE_ROUTES_MAX)) ||
+      profiles_error "$1" "more than $PROFILE_ROUTES_MAX routes in the profile" || return 1
     PROFILE_ROUTES+=("$3") PROFILE_ROUTE_LINES+=("$1")
   elif [[ "$3" != true && "$3" != false ]]; then
     profiles_error "$1" "invalid split '$3': expected true or false"
@@ -272,9 +278,9 @@ profile_settings() {
 # as it was before the call. They print nothing. Only the section of the profile has to be valid; what profile_settings
 # finds in it, PROFILES_WARNINGS included, describes the file before the change.
 #
-# The new text goes to a temporary file in the same directory, .<name>.XXXXXX, which then replaces the file with one
-# rename: a full disk, a failed write or a kill leaves the old file whole. Other hard links to the file keep the old
-# text.
+# The new text goes to a temporary file in the same directory, .<name>.XXXXXX, which then changes places with the file
+# in one step: a full disk, a failed write or a kill leaves a whole file. A text another program has saved until then
+# comes back, or the error names the temporary file that holds it. Other hard links to the file keep the old text.
 #
 # The caller
 #   - holds the lock of the profile file from before the change until after profiles_restore;
@@ -324,9 +330,18 @@ profiles_write() {
     cp --attributes-only --preserve=mode,ownership -- "$path" "$tmp" || exit 1
     printf '%s' "$3" >"$tmp" || exit 1
     sync -- "$tmp" || exit 1
-    # shortcut: an editor that saves between cmp and mv loses its text, a few milliseconds; mv --exchange and a look
-    # at the replaced file would close the gap
     printf '%s' "$2" | cmp -s -- - "$path" || exit 2
+    # An editor may save between cmp and mv: its text is then in the file that comes out
+    if mv --exchange -T -- "$tmp" "$path" 2>/dev/null; then
+      ! printf '%s' "$2" | cmp -s -- - "$tmp" || exit 0
+      # What comes out now must be the new text: after one more save it is that of the editor, and it is not deleted
+      mv --exchange -T -- "$tmp" "$path" 2>/dev/null && printf '%s' "$3" | cmp -s -- - "$tmp" && exit 2
+      trap - EXIT
+      echo "the text another program saved meanwhile is in $tmp"
+      exit 1
+    fi
+    # shortcut: where two files cannot be exchanged, on NFS or with coreutils before 9.5, an editor that saves between
+    # cmp and mv loses its text, a few milliseconds; remove this when no such system is left
     mv -fT -- "$tmp" "$path" || exit 1
   )" && return 0
   if (($? == 2)); then
@@ -339,8 +354,12 @@ profiles_write() {
 
 # profiles_save <file>: writes PROFILES_LINES
 profiles_save() {
-  local IFS=$'\n'
+  local LC_ALL=C IFS=$'\n'
   PROFILES_AFTER="${PROFILES_LINES[*]}"
+  if ((${#PROFILES_AFTER} > PROFILES_SIZE_MAX)); then
+    PROFILES_ERROR="$1 would become longer than $((PROFILES_SIZE_MAX / 1024)) KiB, the limit of the file"
+    return 1
+  fi
   profiles_write "$1" "$PROFILES_BEFORE" "$PROFILES_AFTER" || return 1
   PROFILES_CHANGED=1
 }
@@ -365,6 +384,10 @@ profiles_add_route() {
   for line in "${PROFILE_ROUTES[@]}"; do
     [[ "$line" != "$3" ]] || return 0
   done
+  if ((${#PROFILE_ROUTES[@]} >= PROFILE_ROUTES_MAX)); then
+    PROFILES_ERROR="the profile '$2' has $PROFILE_ROUTES_MAX routes already, the limit of a profile"
+    return 1
+  fi
 
   last="$PROFILE_LINE"
   for line in "${PROFILE_SPLIT_LINE:-0}" "${PROFILE_ROUTE_LINES[@]}"; do

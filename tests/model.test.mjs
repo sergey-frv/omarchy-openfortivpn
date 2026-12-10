@@ -426,16 +426,26 @@ test("parseRoutes rejects the whole list when any part of it is not the contract
 })
 
 test("parseRoutes takes the longest list a profile can have and bounds the rest", () => {
-  // A profile file of 64 KiB and the 1024 routes of a tunnel, more than a status may hold
+  // The limit of the parser that the CLI and the root script share; the output is longer than a status may be
+  const limit = Number(/^PROFILE_ROUTES_MAX=(\d+)/m.exec(source("system/openfortivpn-profiles.sh"))[1])
   const long = routesJson(r => {
-    r.routes = Array.from({ length: 1024 }, (_, i) => ({
+    r.routes = Array.from({ length: limit }, (_, i) => ({
       value: `host-${i}.department.corp.example.com`, kind: "name", addresses: [`10.0.${i >> 8}.${i & 255}`]
     }))
   })
   assert.ok(long.length > 65536)
-  assert.equal(Model.parseRoutes(long).routes.length, 1024)
-  assert.equal(Model.parseRoutes(routesJson(r => { r.more = "x".repeat(600000) })).ok, false)
-  assert.equal(Model.parseRoutes(routesJson(r => { r.routes = Array.from({ length: 1025 }, () => r.routes[2]) })).ok, false)
+  assert.equal(Model.parseRoutes(long).routes.length, limit)
+  // Every name with as many addresses as the root script keeps for one
+  const addresses = Number(/^MAX_ADDRESSES=(\d+)/m.exec(source("system/openfortivpn-split"))[1])
+  const full = routesJson(r => {
+    r.routes = Array.from({ length: limit }, (_, i) => ({
+      value: `host-${i}.department.corp.example.com`, kind: "name",
+      addresses: Array.from({ length: addresses }, (_, j) => `100.100.100.${100 + j % 100}`)
+    }))
+  })
+  assert.equal(Model.parseRoutes(full).routes.length, limit)
+  assert.equal(Model.parseRoutes(routesJson(r => { r.more = "x".repeat(2 * full.length) })).ok, false)
+  assert.equal(Model.parseRoutes(routesJson(r => { r.routes = Array.from({ length: limit + 1 }, () => r.routes[2]) })).ok, false)
 })
 
 // What `fortivpn check --json` prints
@@ -534,7 +544,8 @@ const CLI = "/home/user/.local/bin/fortivpn"
 
 test("argv of routes, split and check: the typed text is one argument after --", () => {
   assert.deepEqual(Model.routesArgv(CLI, "work"), [CLI, "routes", "list", "--profile", "work", "--json"])
-  assert.deepEqual(Model.checkArgv(CLI, " git.example.com "), [CLI, "check", "--json", "--", "git.example.com"])
+  assert.deepEqual(Model.checkArgv(CLI, "work", " git.example.com "),
+    [CLI, "check", "--profile", "work", "--json", "--", "git.example.com"])
 
   // setsid: the command goes on when the shell that waits for it is restarted
   const change = ["setsid", "--fork", "--wait", CLI]
@@ -547,13 +558,13 @@ test("argv of routes, split and check: the typed text is one argument after --",
   assert.deepEqual(Model.changeArgv(CLI, "work", "off", "ignored"), [...change, "split", "off", "--profile", "work"])
 
   for (const typed of ["--json", "--profile", "-x", "--", "$(id)", "a; rm -rf b", "`id`", "'x' \"y\"", "*", MARKUP]) {
-    for (const argv of [Model.checkArgv(CLI, typed), Model.changeArgv(CLI, "work", "add", typed)]) {
+    for (const argv of [Model.checkArgv(CLI, "work", typed), Model.changeArgv(CLI, "work", "add", typed)]) {
       assert.equal(argv.indexOf("--"), argv.length - 2, typed)
       assert.ok(typed.startsWith(argv.at(-1)), typed)
       assert.ok(!argv.includes("sh") && !argv.includes("bash") && !argv.includes("-c"))
     }
   }
-  for (const argv of [Model.checkArgv(CLI, "https://login:secret@git.example.com/secret?secret"),
+  for (const argv of [Model.checkArgv(CLI, "work", "https://login:secret@git.example.com/secret?secret"),
     Model.changeArgv(CLI, "work", "add", "https://login:secret@git.example.com/secret?secret")]) {
     assert.doesNotMatch(argv.join(" "), /login|secret/)
   }
@@ -562,17 +573,18 @@ test("argv of routes, split and check: the typed text is one argument after --",
 test("argv of routes, split and check is empty without anything to run", () => {
   for (const profile of ["", "-x", "--json", "a b", MARKUP, null]) {
     assert.deepEqual(Model.routesArgv(CLI, profile), [])
+    assert.deepEqual(Model.checkArgv(CLI, profile, "git.example.com"), [])
     assert.deepEqual(Model.changeArgv(CLI, profile, "on"), [])
   }
   for (const action of ["", "list", "toString", "down", null]) assert.deepEqual(Model.changeArgv(CLI, "work", action, "a.example.com"), [])
   for (const blank of ["", "  ", null, undefined]) {
-    assert.deepEqual(Model.checkArgv(CLI, blank), [])
+    assert.deepEqual(Model.checkArgv(CLI, "work", blank), [])
     assert.deepEqual(Model.changeArgv(CLI, "work", "add", blank), [])
   }
   // Only a value of the list is removed
   for (const value of ["", "--all", "https://git.example.com/", MARKUP, null]) assert.deepEqual(Model.changeArgv(CLI, "work", "remove", value), [])
   assert.deepEqual(Model.routesArgv("", "work"), [])
-  assert.deepEqual(Model.checkArgv("", "git.example.com"), [])
+  assert.deepEqual(Model.checkArgv("", "work", "git.example.com"), [])
   assert.deepEqual(Model.changeArgv("", "work", "on"), [])
 })
 
@@ -646,13 +658,15 @@ function run(change = {}) {
   return { exitCode: 0, timedOut: false, dropped: false, output: "", errors: "", ...change }
 }
 
-test("sameTunnel: only an up tunnel of the same profile goes on", () => {
-  const up = { state: "up", profile: "work" }
+test("sameTunnel: only an up tunnel of the same profile goes on, not a new connection of it", () => {
+  const up = { state: "up", profile: "work", since: 1700000000 }
   assert.equal(Model.sameTunnel(up, { ...up }), true)
   assert.equal(Model.sameTunnel(null, up), false)
-  assert.equal(Model.sameTunnel(up, { state: "up", profile: "lab" }), false)
-  assert.equal(Model.sameTunnel(up, { state: "connecting", profile: "work" }), false)
-  assert.equal(Model.sameTunnel({ state: "connecting", profile: "work" }, up), false)
+  assert.equal(Model.sameTunnel(up, { ...up, profile: "lab" }), false)
+  // A reconnect between two polls
+  assert.equal(Model.sameTunnel(up, { ...up, since: up.since + 5 }), false)
+  assert.equal(Model.sameTunnel(up, { ...up, state: "connecting" }), false)
+  assert.equal(Model.sameTunnel({ ...up, state: "connecting" }, up), false)
   assert.equal(Model.sameTunnel({ state: "down", profile: "" }, { state: "down", profile: "" }), false)
 })
 
