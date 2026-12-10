@@ -6,6 +6,9 @@ profiles. While a login is in progress, it opens the SAML login link. When a con
 The `fortivpn` CLI does the same from a terminal, including over SSH, and accepts the result of a login made in a
 browser on another device.
 
+By default, the VPN gateway decides what goes through the VPN, and that is usually all traffic. With a
+[split tunnel](#split-tunnel), only the destinations you list go through it.
+
 Each profile runs as its own instance of the packaged systemd unit, `openfortivpn@<profile>.service`. The tunnel
 therefore survives a shell restart or logout, and its log goes to the journal.
 
@@ -20,32 +23,52 @@ The first command clones the plugin into `~/.config/omarchy/plugins/sergey-frv.o
 system part and adds the widget to the right section of the bar. It asks for the sudo password and does the
 following:
 
-1. Installs the `openfortivpn` package.
+1. Installs the packages `openfortivpn` and `bind`, unless they are there already. `bind` provides `dig`, which asks
+   the DNS servers of the VPN for the names in a split tunnel list and for the address you give to `fortivpn check`.
 2. Writes `/etc/openfortivpn/<profile>.conf` for every profile listed in `~/.config/openfortivpn-profiles.conf`.
-3. Installs the wrapper `/usr/local/lib/openfortivpn-saml`, owned by root with mode 755. It runs openfortivpn
-   with `--saml-login` and starts it again each time openfortivpn gives up waiting for the login, so the login
-   can take up to 5 minutes.
-4. Installs the drop-in `/etc/systemd/system/openfortivpn@.service.d/saml.conf`, which makes the unit run
-   openfortivpn through the wrapper.
-5. Installs the polkit rule `/etc/polkit-1/rules.d/50-openfortivpn.rules`, which lets members of `wheel` start and
-   stop `openfortivpn@*.service` without a password.
-6. Links `~/.local/bin/fortivpn` to `bin/fortivpn` of the plugin.
+3. Installs the script `/usr/local/lib/openfortivpn-split`, which sets the routes and the DNS of a
+   [split tunnel](#split-tunnel), and `/usr/local/lib/openfortivpn-profiles.sh`, which reads the profile file for it.
+   `/etc/openfortivpn/split-source` tells the script whose profile file to read and where it is.
+4. Installs the systemd units that run this script: `openfortivpn-split@.service` after a change of the list, and
+   `openfortivpn-split-refresh@.timer` with its service regularly while the tunnel is up.
+5. Installs the wrapper `/usr/local/lib/openfortivpn-saml`. It runs openfortivpn with `--saml-login` and starts it
+   again each time openfortivpn gives up waiting for the login, so the login can take up to 5 minutes.
+6. Installs the drop-in `/etc/systemd/system/openfortivpn@.service.d/saml.conf`, which makes the unit run
+   openfortivpn through the wrapper and call the split tunnel script when the tunnel comes up and goes down.
+7. Installs the polkit rule `/etc/polkit-1/rules.d/50-openfortivpn.rules`, which lets members of `wheel` start and
+   stop `openfortivpn@*.service`, and start `openfortivpn-split@*.service`, without a password.
+8. Links `~/.local/bin/fortivpn` to `bin/fortivpn` of the plugin.
 
-Rerun `install.sh` after you edit the profile file. Profiles removed from the file lose their generated config.
-`install.sh` never overwrites a config in `/etc/openfortivpn` that it did not generate.
+The scripts in `/usr/local/lib` run as root and are owned by root. The install does not disconnect a tunnel that is up.
 
-`omarchy plugin update sergey-frv.openfortivpn` updates the plugin folder, and with it the widget and the
-`fortivpn` CLI, but not the system part. Rerun `install.sh` once after an update that changes files in `system/`,
-such as the update that added the wrapper. Until then, the unit runs with the old drop-in: a pasted redirect is
-still accepted, but openfortivpn waits for the login only about 50 seconds.
+Rerun `install.sh` after you add, change or remove a profile in the profile file. The `split` and `route` lines of a
+profile do not need that. Profiles removed from the file lose their generated config. `install.sh` never overwrites a
+config in `/etc/openfortivpn` that it did not generate.
+
+### Update
+
+```bash
+omarchy plugin update sergey-frv.openfortivpn
+~/.config/omarchy/plugins/sergey-frv.openfortivpn/install.sh
+```
+
+The first command updates the plugin folder, and with it the widget and the `fortivpn` CLI, but not the system part.
+Rerun `install.sh` after an update that changes files in `system/`, such as the one that added the split tunnel. Until
+then you can connect and disconnect as before, but the split tunnel cannot be changed: `fortivpn` names the outdated
+file and asks you to run `install.sh`.
 
 ## Profiles
 
-`~/.config/openfortivpn-profiles.conf` has one profile per line:
+`~/.config/openfortivpn-profiles.conf` has one profile per line, with the optional settings of its split
+tunnel below it:
 
 ```
 # name | host:port[/realm] |
 work     | vpn.example.com:443 |
+split = true
+route = corp.example.com
+route = 10.0.0.0/16
+
 work-old | vpn-old.example.com:10443/staff |
 ```
 
@@ -53,21 +76,35 @@ work-old | vpn-old.example.com:10443/staff |
 - **host:port/realm**: the FortiGate address. The port and the realm are optional.
 - **third column**: kept for compatibility. Extra arguments are ignored with a warning, because the service
   passes only the host, the port and the realm.
+- **`split`** and **`route`**: the [split tunnel](#split-tunnel) of the profile above them. `split` is `true` or
+  `false` and appears at most once. Each `route` line holds one destination: a name, an IPv4 address or an IPv4 subnet.
+
+You can edit the `split` and `route` lines by hand or leave them to `fortivpn` and the panel, which keep the rest of the
+file as it is. An invalid value in one of these lines keeps the profile from connecting; the error names the line.
+Versions of the plugin before the split tunnel do not accept these lines: delete them before you go back to such a
+version.
 
 ## Use
 
 - **Bar widget**: a click opens the panel. The panel shows the tunnel state, lists the profiles, and connects or
   disconnects them. While the tunnel is up, the header shows its address and how long it has been up; a click on
   the address, or the `c` key, copies it to the clipboard. Below the header, the panel shows the public IP: the
-  address the internet sees you from while the tunnel is up, which a click copies as well. While the SAML login
-  is in progress, the panel offers the login link. After a failure, it offers the log. The shield icon is dimmed
-  while the tunnel is down, pulses while it connects, and turns red when the connection fails.
+  address that websites see when you reach them through the VPN. A click copies it as well. While the SAML login
+  is in progress, the panel offers the login link. After a failure, it offers the log. The signpost button of a
+  profile opens its [split tunnel](#in-the-panel). The shield icon is dimmed while the tunnel is down, pulses while
+  it connects, and turns red when the connection fails.
+- **Keys in the panel**: the first arrow key shows the selection, `↑` and `↓` move it, and `Enter` connects the selected
+  profile. `→` selects the signpost button of that profile, and `Enter` then opens its split tunnel. `d` disconnects,
+  `r` refreshes, `o` opens the login link, `Shift+L` opens the log, `c` copies the tunnel's address, and `Esc` closes
+  the panel.
 - **Public IP**: the widget asks Cloudflare's `https://www.cloudflare.com/cdn-cgi/trace` once when the tunnel
-  comes up or switches profile, and again when the panel opens if the last answer is older than a minute. The
-  lookup goes by name, like an ordinary site: a network may send traffic to the `1.1.1.1` resolver out of another
-  exit, which would show an address other websites do not see. That request shows your address to Cloudflare. To
-  switch the lookup off, set `publicIpLookup` to `false` in the widget's settings
-  (`omarchy bar set sergey-frv.openfortivpn publicIpLookup false`); the row disappears and no request is made.
+  comes up or switches profile, and again when the panel opens if the last answer is older than a minute. The request
+  always goes through the VPN. With the split tunnel on, the row is therefore called `Public IP through the VPN`:
+  websites outside your list see your usual address. The lookup goes by name, like an ordinary site: a network may
+  send traffic to the `1.1.1.1` resolver out of another exit, which would show an address other websites do not see.
+  That request shows the address to Cloudflare. To switch the lookup off, set `publicIpLookup` to `false` in the
+  widget's settings (`omarchy bar set sergey-frv.openfortivpn publicIpLookup false`); the row disappears and no
+  request is made.
 - **Notifications**: the widget notifies when the tunnel comes up, when a connection fails, and when the tunnel
   drops without a disconnect from you. The notification about the tunnel coming up can be switched off in the
   widget's settings (`notifyOnConnect`).
@@ -81,11 +118,17 @@ work-old | vpn-old.example.com:10443/staff |
   fortivpn status [--json]   # down | connecting | up | failed; the address and start time when up
   fortivpn profiles [--json]
   fortivpn log [profile]     # journal of the last connection attempt
+  fortivpn check <address>   # test an address through the VPN
+  fortivpn routes ...        # the split tunnel list: list, add, remove, apply
+  fortivpn split on|off      # turn the split tunnel on or off
   ```
 
+  The last three are described in [Split tunnel](#split-tunnel).
+
   `fortivpn status --json` prints
-  `{"profile", "state", "url", "message", "ip", "since"}`: `url` is the SAML login link while connecting,
-  `message` the reason of a failure, `ip` the tunnel's IPv4 address and `since` the Unix time it came up.
+  `{"profile", "state", "url", "message", "ip", "since", "mode"}`: `url` is the SAML login link while connecting,
+  `message` the reason of a failure, `ip` the tunnel's IPv4 address, `since` the Unix time it came up, and
+  `mode` is `full` or `split` while the tunnel is up.
 
   Every `up` writes its profile to `~/.local/state/fortivpn/last-profile`. Without a remembered profile, or when
   that profile is gone from `/etc/openfortivpn`, `up --last` behaves as `up` without a profile.
@@ -158,35 +201,155 @@ ssh -L 8020:127.0.0.1:8020 <host>
 
 Run `fortivpn up` in that SSH session and open the printed login URL in the local browser.
 
+## Split tunnel
+
+With the split tunnel on, only the destinations in the profile's list go through the VPN. Everything else goes out
+directly, as if there were no VPN. Each profile has its own switch and its own list; a profile where you never turned
+it on works as before.
+
+To turn it on, fill the list, switch it on and reconnect:
+
+```bash
+fortivpn routes add corp.example.com
+fortivpn routes add 10.0.0.0/16
+fortivpn split on
+fortivpn down && fortivpn up
+```
+
+The reconnect is needed only after the first `split on`, for a tunnel that came up without the setting. After that,
+changes of the list and `split on` or `split off` apply to the running tunnel, without a new login.
+
+`fortivpn split off` sends everything through the VPN again and keeps the list for later.
+
+### What to put in the list
+
+A name and a subnet do different things:
+
+- **A name**, such as `corp.example.com`, sends DNS lookups for that name and all its subdomains to the DNS servers of
+  the VPN. It also sends traffic through the VPN, but only to the addresses of exactly that name. New addresses are
+  picked up every 5 minutes while the tunnel is up.
+- **A subnet**, such as `10.0.0.0/16`, or a single address, such as `192.0.2.10`, sends traffic to these addresses
+  through the VPN. It does not affect DNS.
+
+With only `corp.example.com` in the list, `wiki.corp.example.com` gets its address from the VPN, but the traffic to it
+still goes out directly. To send it through the VPN, add the subnet its address is in, or add `wiki.corp.example.com`
+itself. A list therefore usually holds the company's domain and the subnets of its network.
+
+A name needs at least two parts and takes no `*`, since subdomains are covered anyway. Of a URL, `routes add` takes only
+the host. Subnets run from `/8` to `/32`.
+
+### Find out what is missing
+
+When a site does not open with the split tunnel on, check its address:
+
+```console
+$ fortivpn check https://git.example.com/project
+git.example.com:443
+DNS of the VPN: NOERROR, 10.3.0.10
+TCP through the VPN: connected to 10.3.0.10
+Route now: direct, not through the VPN
+Add it to the list: fortivpn routes add --profile work git.example.com
+```
+
+`check` asks the DNS servers of the VPN for the name and connects to the address through the VPN, whatever is in the
+list. `Route now` tells which way your applications go at the moment. Here the server answers through the VPN, but
+applications go past it, so the name belongs in the list.
+
+`Route now` looks only at the address. A name outside the list can have an address inside a listed subnet; then the
+route is `through the VPN`, but applications still look the name up in your usual DNS and may not find it. Add the name
+in that case too.
+
+`check` takes a name, an IPv4 address, `host:port` or a URL. The port is 443 unless you give one, or 80 for `http://`.
+It needs a connected tunnel, works in the full tunnel too, and changes nothing. The exit code is 0 when the connection
+succeeds and 1 otherwise; `--json` prints the result for scripts.
+
+### Commands
+
+```bash
+fortivpn routes list [--json]      # the list, with the addresses in use for each name
+fortivpn routes add <address>      # a name, an IPv4 address, a subnet or a URL
+fortivpn routes remove <value>     # a value as `routes list` shows it
+fortivpn routes apply              # apply the profile file after you edited it by hand
+fortivpn split on|off
+```
+
+The commands mean the connected profile. Without one, they mean the only profile, or ask which one on a terminal; name
+another one with `--profile <profile>`.
+
+A change is applied as a whole or not at all. When the tunnel cannot take it, the command prints the reason and leaves
+the profile file and the routes as they were. This happens, for example, when another program, such as Docker, already
+has a route for the same subnet, or when a subnet covers the VPN gateway or your router.
+
+### In the panel
+
+The signpost button in a profile's row opens the profile's split tunnel. There you can switch it on and off, remove
+destinations, check an address and add it with **Add to \<profile\>**. The panel says when the VPN has to be
+reconnected, and shows **Apply** when the profile file was edited but not applied.
+
+The address field works only while this profile is connected. Otherwise, add destinations with `fortivpn routes add`.
+
+Keys: `↑` and `↓` move, `Enter` presses the selected control, `/` goes to the address field, `Delete` or `x` removes the
+selected destination, `r` refreshes, and `Esc` goes back to the profiles. In the address field, `Enter` starts the
+check.
+
+### Limits
+
+- **IPv4 only.** IPv6 traffic never goes through the VPN, with or without the split tunnel. If a listed name also has an
+  IPv6 address, an application may use it and go past the VPN; `fortivpn check` warns about such names.
+- **Applications with their own DNS.** A browser with DNS over HTTPS does not ask the DNS servers of the VPN, so it may
+  not find internal names. Turn DNS over HTTPS off in the browser. Listed subnets and addresses work regardless.
+- **Open connections.** When a change moves an address into or out of the VPN, connections already open to it break.
+  Open them again.
+- **Without the VPN.** When the tunnel is down, listed destinations are not blocked: traffic to them goes out directly.
+- **Another network.** When you move to a network that gives your computer another address, reconnect the VPN. This
+  holds without the split tunnel as well.
+- **Routes from the gateway.** Once a profile has a `split` line, also `split = false`, the routes the VPN gateway sends
+  are ignored. To go back to them, delete the `split` line and reconnect.
+
 ## Uninstall
 
 ```bash
 ~/.config/omarchy/plugins/sergey-frv.openfortivpn/uninstall.sh
 ```
 
-The script disconnects the tunnel. It removes the generated profile configs, the drop-in, the wrapper
-`/usr/local/lib/openfortivpn-saml`, the polkit rule, the `fortivpn` link, the `openfortivpn` package and the
-plugin. The profile file `~/.config/openfortivpn-profiles.conf` stays.
+The script disconnects the tunnel. It removes the generated profile configs, everything it installed in
+`/usr/local/lib`, `/etc/systemd/system` and `/etc/polkit-1/rules.d`, the file `/etc/openfortivpn/split-source`, the
+`fortivpn` link, the `openfortivpn` package and the plugin.
+
+Two things stay: the profile file `~/.config/openfortivpn-profiles.conf`, and the package `bind`, because other programs
+may use its `dig`. If you do not need it, remove it with `omarchy pkg drop bind`.
 
 `omarchy plugin remove sergey-frv.openfortivpn` removes only the widget and leaves the system part in place.
 
 ## Development
 
-The plugin logic lives in `Model.js`, which runs without Qt. Its tests use the Node.js test runner:
+The plugin logic lives in `Model.js`, which runs without Qt. Its tests use the Node.js test runner; they also check
+the translations and the polkit rule:
 
 ```bash
 node --test tests/
 ```
 
-The tests of the `fortivpn` CLI and the wrapper `system/openfortivpn-saml` are plain bash. They replace the system
-commands with stubs and openfortivpn with a fake, so they need neither systemd nor a gateway:
+The other tests are plain bash. Two of them replace the system commands with stubs and openfortivpn with a fake, so they
+need neither root nor systemd nor a gateway. They do need `jq`, `python3` and the locale `en_US.utf8`:
 
 ```bash
-bash tests/fortivpn.test.sh
+bash tests/fortivpn.test.sh   # the CLI, the wrapper, install.sh and uninstall.sh
+bash tests/split.test.sh      # the profile file and the split tunnel script
 ```
 
-The shell reloads a plugin when its files change in `~/.config/omarchy/plugins/sergey-frv.openfortivpn`. A copy that lives
-elsewhere and is linked into that folder is not reloaded, so run `omarchy restart shell` after every edit. Plugin
+The third one checks with the real kernel where the packets go. It creates a network namespace of its own, so it needs
+no root and does not touch the routes of the machine:
+
+```bash
+bash tests/split-netns.test.sh
+```
+
+It needs `dig`, `jq`, `python3` and permission to create user namespaces. When something is missing, it prints `SKIP`
+with the reason and exits with code 77.
+
+The shell reloads a plugin when its files change in `~/.config/omarchy/plugins/sergey-frv.openfortivpn`. A copy that
+lives elsewhere and is linked into that folder is not reloaded, so run `omarchy restart shell` after every edit. Plugin
 validation also rejects symlinks inside the plugin folder.
 
 ## License
