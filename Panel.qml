@@ -29,7 +29,6 @@ Panel {
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color accent: Commons.Color.accent
-  readonly property color warning: Commons.Color.warning
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property color barDim: Qt.darker(barForeground, 1.55)
@@ -826,7 +825,6 @@ Panel {
     MessageLabel {
       visible: routesScreen.pending === "reconnect"
       text: catalog.t("routes.reconnect")
-      color: root.warning
     }
 
     Column {
@@ -836,7 +834,6 @@ Panel {
 
       MessageLabel {
         text: catalog.t("routes.notApplied")
-        color: root.warning
       }
 
       Button {

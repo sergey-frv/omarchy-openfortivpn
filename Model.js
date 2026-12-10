@@ -149,8 +149,9 @@ function areIpv4(list) {
 // `fortivpn routes list --json`:
 //   { ok: true, split, pending, routes: [{ value, addresses }] }
 // split is a boolean; pending is "" (the tunnel follows the list), "apply"
-// (the list is not applied) or "reconnect"; addresses are those the connected tunnel uses for a name. One bad entry
-// rejects the list, { ok: false, error }: a list without it would be wrong.
+// (the list is not applied) or "reconnect"; addresses are those the connected
+// tunnel uses for a name. One bad entry rejects the list, { ok: false, error }:
+// a list without it would be wrong.
 function parseRoutes(raw) {
   var parsed = parseObject(raw, MAX_ROUTES_RAW, "list")
   if (parsed.error) return parsed
@@ -205,8 +206,7 @@ function parseCheck(raw) {
 }
 
 // The rows that show a result of parseCheck: [{ label, text, tone }], tone
-// "normal" or "error". DNS and TCP keep their names in every
-// language.
+// "normal" or "error". DNS and TCP keep their names in every language.
 function checkRows(result, tr) {
   if (!result) return []
   var t = translator(tr)
@@ -256,10 +256,7 @@ function cliWarnings(stderr) {
   return result
 }
 
-// What the end of a command of the CLI means for the service. `run` is
-// { exitCode, timedOut, dropped, output, errors }, dropped when nobody waits
-// for the answer any more: then there is no outcome, null. `log` is for the
-// journal of the shell.
+// Why a command of the CLI failed or had to be stopped, for display.
 function runError(run, tr) {
   return run.timedOut ? translator(tr)("error.timeout", "fortivpn did not answer in time") : cliError(run.errors, run.exitCode)
 }
@@ -267,6 +264,12 @@ function runError(run, tr) {
 function unreadable(tr) {
   return translator(tr)("error.unreadable", "fortivpn printed an answer the panel cannot read")
 }
+
+// What the end of a command of the CLI means for the service: routesOutcome,
+// checkOutcome and changeOutcome. `run` is
+// { exitCode, timedOut, dropped, output, errors }, dropped when nobody waits
+// for the answer any more: then there is no outcome, null. `log` is for the
+// journal of the shell.
 
 // `routes list`: { routes, error, log }. After a failure routes is `last`, the
 // list of before; the same list keeps its object: a new one would rebuild the

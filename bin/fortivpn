@@ -16,6 +16,7 @@
 set -euo pipefail
 
 PROFILE_DIR="/etc/openfortivpn"
+TUNNEL=ppp0    # every profile creates it
 SAML_PORT=8020 # default port of openfortivpn --saml-login
 # ASCII letters and digits, listed one by one: in a UTF-8 locale the ranges A-Z, a-z and 0-9 of a bash regex also
 # match letters and digits such as é or ², whatever LANG the terminal has
@@ -29,6 +30,7 @@ PROFILES_LOCK="${XDG_STATE_HOME:-$HOME/.local/state}/fortivpn/profiles.lock"
 PROFILES_LOCK_TIMEOUT=60 # seconds, more than one change takes: TimeoutStartSec=45s of openfortivpn-split@.service
 # The state of the split tunnel, see openfortivpn-split
 SPLIT_RUN_DIR="/run/openfortivpn-split"
+CHECK_ADDRESSES=4 # of a name are tried by `check`, one after another
 LIB_DIR="/usr/local/lib"
 UNIT_DIR="/etc/systemd/system"
 SAML_URL_RE="Authenticate at '(https?://[^']+)'"
@@ -67,6 +69,9 @@ styled() {
 
 info() { styled 39 "$*"; }
 success() { styled 82 "$*"; }
+
+# The shell plugin tells warnings from errors by the prefix
+warn() { printf 'Warning: %s\n' "$*" >&2; }
 
 error() {
   if [[ -t 2 ]] && has_gum; then
@@ -517,9 +522,9 @@ cmd_toggle() {
   fi
 }
 
-# IPv4 address of the tunnel interface; every profile creates ppp0
+# IPv4 address of the tunnel interface
 tunnel_ip() {
-  ip -j -4 addr show dev ppp0 2>/dev/null | jq -r '.[0].addr_info[0].local // empty' 2>/dev/null || true
+  ip -j -4 addr show dev "$TUNNEL" 2>/dev/null | jq -r '.[0].addr_info[0].local // empty' 2>/dev/null || true
 }
 
 # Unix time the unit became active, which is when openfortivpn reported the tunnel up (Type=notify)
@@ -531,7 +536,7 @@ active_since() {
 }
 
 cmd_status() {
-  local current unit="" state="down" profile="" url="" message="" invocation ip="" since="" mode="" split
+  local current unit="" state="down" profile="" url="" message="" invocation ip="" since="" mode=""
 
   current="$(current_instance)"
   if [[ -n "$current" ]]; then
@@ -548,10 +553,9 @@ cmd_status() {
       ip="$(tunnel_ip)"
       since="$(active_since "$unit")"
       mode="full"
-      if [[ "$(run_mode "$profile" "$invocation")" == managed ]]; then
-        # The first line of the file
-        { read -r _ split <"$SPLIT_RUN_DIR/$profile/applied"; } 2>/dev/null || split=""
-        [[ "$split" != true ]] || mode="split"
+      if [[ "$(run_mode "$profile" "$invocation")" == managed ]] && read_applied "$profile" &&
+        [[ "$APPLIED_SPLIT" == true ]]; then
+        mode="split"
       fi
       ;;
     failed) message="$(failure_message "$unit" "$invocation")" ;;
@@ -683,7 +687,7 @@ run_mode() {
   [[ -z "$run" || "$run" != "$2" ]] || printf '%s\n' "$mode"
 }
 
-# read_tunnel <profile>: sets TUNNEL to what a change of the profile file means for the profile
+# read_tunnel <profile>: sets TUNNEL_MODE to what a change of the profile file means for the profile
 #   ""         it is not connected, the file is read when it connects
 #   legacy     the tunnel came up without a split line and stays as it is until a reconnect
 #   managed    the file can be applied to the tunnel
@@ -692,15 +696,31 @@ read_tunnel() {
   unit="$(unit_of "$1")"
   state="$(unit_property "$unit" ActiveState)"
   mode="$(run_mode "$1" "$(unit_property "$unit" InvocationID)")"
-  TUNNEL=""
+  TUNNEL_MODE=""
   case "$state" in
-  active) TUNNEL="${mode:-legacy}" ;;
+  active) TUNNEL_MODE="${mode:-legacy}" ;;
   activating)
     # The mode is fixed before the login, the list is read after it. The file gateway shows that the list has been
     # read: the unit that applies the file waits until the tunnel is up
-    if [[ "$mode" == legacy || -e "$SPLIT_RUN_DIR/$1/gateway" ]]; then TUNNEL="$mode"; fi
+    if [[ "$mode" == legacy || -e "$SPLIT_RUN_DIR/$1/gateway" ]]; then TUNNEL_MODE="$mode"; fi
     ;;
   esac
+}
+
+# read_applied <profile>: sets APPLIED_SPLIT, APPLIED_ROUTES and APPLIED_ADDRESSES, each "<name> <address>", to what
+# openfortivpn-split has applied to the tunnel. Fails while it has not applied anything
+read_applied() {
+  local kind value
+  APPLIED_SPLIT="" APPLIED_ROUTES=() APPLIED_ADDRESSES=()
+  {
+    while read -r kind value; do
+      case "$kind" in
+      split) APPLIED_SPLIT="$value" ;;
+      route) APPLIED_ROUTES+=("$value") ;;
+      address) APPLIED_ADDRESSES+=("$value") ;;
+      esac
+    done <"$SPLIT_RUN_DIR/$1/applied"
+  } 2>/dev/null
 }
 
 # read_settings <profile>: profile_settings of the profile file. As for the root script, no file is the same as a file
@@ -716,24 +736,22 @@ read_settings() {
 }
 
 # read_pending <profile>: read_tunnel and read_settings with their warnings and those of apply_file printed. Sets
-# PENDING to what is left to do until the tunnel follows the profile file: nothing, apply or reconnect. APPLIED is the
-# state file of the tunnel
+# PENDING to what is left to do until the tunnel follows the profile file: nothing, apply or reconnect, and
+# APPLIED_ADDRESSES to the addresses the tunnel uses
 read_pending() {
-  local route wanted warning
+  local warning
   read_tunnel "$1"
   read_settings "$1"
-  for warning in "${APPLY_WARNINGS[@]}"; do printf 'Warning: %s\n' "$warning" >&2; done
-  for warning in "${PROFILES_WARNINGS[@]}"; do printf 'Warning: %s:%s\n' "$PROFILES_FILE" "$warning" >&2; done
-  PENDING="" APPLIED=""
-  if [[ "$TUNNEL" == legacy ]]; then
+  for warning in "${APPLY_WARNINGS[@]}"; do warn "$warning"; done
+  for warning in "${PROFILES_WARNINGS[@]}"; do warn "$PROFILES_FILE:$warning"; done
+  PENDING="" APPLIED_ADDRESSES=()
+  if [[ "$TUNNEL_MODE" == legacy ]]; then
     [[ -z "$PROFILE_SPLIT" ]] || PENDING=reconnect
-  elif [[ "$TUNNEL" == managed ]]; then
+  elif [[ "$TUNNEL_MODE" == managed ]]; then
     # Not there yet while the tunnel is coming up
-    APPLIED="$(cat "$SPLIT_RUN_DIR/$1/applied" 2>/dev/null)" || return 0
-    # As openfortivpn-split writes it: without a split line the tunnel is a full one
-    wanted="split ${PROFILE_SPLIT:-false}"
-    for route in "${PROFILE_ROUTES[@]}"; do wanted+=$'\n'"route $route"; done
-    [[ "$(grep -v '^address ' <<<"$APPLIED")" == "$wanted" ]] || PENDING=apply
+    read_applied "$1" || return 0
+    # Without a split line the tunnel is a full one
+    [[ "$APPLIED_SPLIT ${APPLIED_ROUTES[*]}" == "${PROFILE_SPLIT:-false} ${PROFILE_ROUTES[*]}" ]] || PENDING=apply
   fi
 }
 
@@ -747,9 +765,7 @@ print_effect() {
     info "The profile file is not applied to the tunnel, apply it: fortivpn routes apply --profile $1"
     ;;
   *)
-    if [[ "$command" == routes && "$PROFILE_SPLIT" != true ]]; then
-      info "The split tunnel of $1 is off, the list is not used. Turn it on: fortivpn split on --profile $1"
-    elif [[ "$TUNNEL" == managed ]]; then
+    if [[ "$TUNNEL_MODE" == managed ]]; then
       info "Applied to the tunnel"
     else
       info "It takes effect when $1 connects"
@@ -840,7 +856,7 @@ change_profile() {
 
   # After the change: a tunnel that comes up from now on reads the new file
   read_tunnel "$1"
-  [[ "$TUNNEL" == managed ]] || return 0
+  [[ "$TUNNEL_MODE" == managed ]] || return 0
   if ! apply_file "$1"; then
     profiles_restore "$PROFILES_FILE" || undone="$PROFILES_ERROR"
     error "Could not apply the change to the tunnel: $APPLY_ERROR. $undone"
@@ -869,14 +885,14 @@ route_value() {
 
 # routes list: what the profile file says, with the addresses the connected tunnel uses for the names
 routes_list() {
-  local kind value address
+  local value address
   local -a rows=()
   local -A addresses=() seen=()
   read_pending "$PROFILE"
 
-  while read -r kind value address; do
-    [[ "$kind" != address ]] || addresses[$value]+=" $address"
-  done < <(grep '^address ' <<<"$APPLIED" | sort -V)
+  while read -r value address; do
+    [[ -z "$value" ]] || addresses[$value]+=" $address"
+  done < <(printf '%s\n' "${APPLIED_ADDRESSES[@]}" | sort -V)
   # One row per value: "<value> <kind> <address>..."
   for value in "${PROFILE_ROUTES[@]}"; do
     [[ -z "${seen[$value]:-}" ]] || continue
@@ -953,7 +969,7 @@ cmd_routes() {
     check_system_part
     lock_profiles
     read_tunnel "$PROFILE"
-    if [[ "$TUNNEL" == managed ]]; then
+    if [[ "$TUNNEL_MODE" == managed ]]; then
       # An invalid file: the reason comes at once and names the line
       read_settings "$PROFILE"
       apply_file "$PROFILE" || error "Could not apply the profile file to the tunnel: $APPLY_ERROR"
@@ -961,7 +977,11 @@ cmd_routes() {
     ;;
   esac
   read_pending "$PROFILE"
-  print_effect "$PROFILE"
+  if [[ -z "$PENDING" && "$PROFILE_SPLIT" != true ]]; then
+    info "The split tunnel of $PROFILE is off, the list is not used. Turn it on: fortivpn split on --profile $PROFILE"
+  else
+    print_effect "$PROFILE"
+  fi
 }
 
 cmd_split() {
@@ -993,8 +1013,6 @@ cmd_split() {
 # when it does not; stderr then holds only warnings. Without a result it exits with 1 and one line with the reason in
 # stderr, and stdout is empty.
 
-CHECK_ADDRESSES=4 # of a name are tried, one after another
-
 # check_target <text>: sets HOST, its ROUTE_KIND and PORT. The text may hold a password, a path or a query: no message
 # repeats any of it and no program gets more than the host and the port
 check_target() {
@@ -1024,7 +1042,7 @@ check_target() {
 
 # through_vpn <address> [from <address>]: whether the route of the address is through ppp0 now
 through_vpn() {
-  [[ "$(ip -4 route get "$@" 2>/dev/null)" == *" dev ppp0 "* ]]
+  [[ "$(ip -4 route get "$@" 2>/dev/null)" == *" dev $TUNNEL "* ]]
 }
 
 # require_tunnel: ends the command unless ppp0 still has TUNNEL_IP, the address it had when the check began
@@ -1042,7 +1060,7 @@ ask_dns() {
   local line type data
   require_tunnel
   through_vpn "$1" from "$TUNNEL_IP" ||
-    error "The VPN DNS server $1 is not reached through ppp0, the query was not sent"
+    error "The VPN DNS server $1 is not reached through $TUNNEL, the query was not sent"
   DNS_STATUS=TIMEOUT ANSWER=()
   while IFS= read -r line; do
     if [[ "$line" =~ ^\;\;\ -\>\>HEADER\<\<-.*\ status:\ ([A-Z0-9]+), ]]; then
@@ -1061,8 +1079,9 @@ ask_dns() {
 resolve_host() {
   local server output
   local -a words
+  SERVERS=() HOST_STATUS=TIMEOUT ADDRESSES=() HAS_IPV6=""
   command -v dig >/dev/null || error "dig is missing, install the package bind"
-  output="$(resolvectl dns ppp0 2>/dev/null)" || true
+  output="$(resolvectl dns "$TUNNEL" 2>/dev/null)" || true
   # "Link 7 (ppp0): <server> <server>", broken at 80 characters
   read -r -d '' -a words <<<"${output#*):}" || true
   for server in "${words[@]}"; do
@@ -1070,7 +1089,6 @@ resolve_host() {
   done
   ((${#SERVERS[@]} > 0)) || error "The VPN has no IPv4 DNS server to ask for the name"
 
-  HOST_STATUS=TIMEOUT
   for server in "${SERVERS[@]}"; do
     ask_dns "$server" A
     [[ "$DNS_STATUS" == TIMEOUT ]] || HOST_STATUS="$DNS_STATUS"
@@ -1090,7 +1108,7 @@ resolve_host() {
 # the sign of success is the time of the connection
 try_tcp() {
   local output rc=0
-  output="$(LC_ALL=C curl -qsSv --interface 'if!ppp0' --noproxy '*' --connect-timeout 5 --max-time 6 -t NONE=1 \
+  output="$(LC_ALL=C curl -qsSv --interface "if!$TUNNEL" --noproxy '*' --connect-timeout 5 --max-time 6 -t NONE=1 \
     -o /dev/null -w '\ntime_connect=%{time_connect}\n' "telnet://$1:$PORT" </dev/null 2>&1)" || rc=$?
   [[ ! "$output" =~ time_connect=[0-9.]*[1-9] ]] || return 0
   TCP_ERROR="curl exit status $rc"
@@ -1107,28 +1125,68 @@ try_tcp() {
 # parent domain, so that applications ask the DNS of the VPN for the name, false when not, empty without a list and for
 # an address. IN_FILE is 1 when the profile file holds HOST itself
 read_list() {
-  local applied="" kind value
+  local value
   # profile_settings sets it too
   local ROUTE_KIND="$ROUTE_KIND"
   LISTED="" IN_FILE=""
-  if [[ "$ROUTE_KIND" == name &&
-    "$(run_mode "$1" "$(unit_property "$(unit_of "$1")" InvocationID)")" == managed ]]; then
-    applied="$(cat "$SPLIT_RUN_DIR/$1/applied" 2>/dev/null)" || true
+  if [[ "$ROUTE_KIND" == name ]]; then
+    read_tunnel "$1"
+    if [[ "$TUNNEL_MODE" == managed ]] && read_applied "$1" && [[ "$APPLIED_SPLIT" == true ]]; then
+      LISTED=false
+      for value in "${APPLIED_ROUTES[@]}"; do [[ ".$HOST" != *".$value" ]] || LISTED=true; done
+    fi
   fi
-  while read -r kind value _; do
-    case "$kind $value" in
-    "split true") LISTED=false ;;
-    "route "*) [[ -z "$LISTED" || ".$HOST" != *".$value" ]] || LISTED=true ;;
-    esac
-  done <<<"$applied"
 
   # Only for the advice: a file with a mistake is not the concern of this command
   [[ -f "$PROFILES_FILE" && -r "$PROFILES_FILE" ]] && profile_settings "$1" <"$PROFILES_FILE" || return 0
   for value in "${PROFILE_ROUTES[@]}"; do [[ "$value" != "$HOST" ]] || IN_FILE=1; done
 }
 
+# print_check <profile> <address> <path> <fix>: the result of cmd_check, with the last address it tried
+print_check() {
+  local profile="$1" address="$2" path="$3" fix="$4"
+  if [[ -n "$OPT_JSON" ]]; then
+    jq -nc --arg host "$HOST" --argjson port "$PORT" --arg status "$HOST_STATUS" --arg servers "${SERVERS[*]}" \
+      --arg addresses "${ADDRESSES[*]}" --arg address "$address" --arg error "$TCP_ERROR" --arg path "$path" \
+      --arg listed "$LISTED" --arg fix "$fix" '
+      def nullable: if . == "" then null else . end;
+      def words: split(" ") | map(select(. != ""));
+      {target: "\($host):\($port)", host: $host, port: $port,
+       dns: {status: ($status | nullable), servers: ($servers | words), addresses: ($addresses | words)},
+       tcp: {ok: ($error == ""), address: ($address | nullable), error: ($error | nullable)},
+       path: ($path | nullable), listed: (if $listed == "" then null else $listed == "true" end),
+       fix: ($fix | nullable)}'
+    return
+  fi
+
+  info "$HOST:$PORT"
+  case "$HOST_STATUS" in
+  "") ;;
+  TIMEOUT) printf 'DNS of the VPN: no answer\n' ;;
+  NOERROR) printf 'DNS of the VPN: NOERROR, %s\n' "${ADDRESSES[*]:-no IPv4 address}" ;;
+  *) printf 'DNS of the VPN: %s\n' "$HOST_STATUS" ;;
+  esac
+  if [[ -z "$TCP_ERROR" ]]; then
+    printf 'TCP through the VPN: connected to %s\n' "$address"
+  elif [[ -n "$address" ]]; then
+    printf 'TCP through the VPN: %s: %s\n' "$address" "$TCP_ERROR"
+  fi
+  case "$path" in
+  vpn)
+    printf 'Route now: through the VPN\n'
+    [[ "$LISTED" != false ]] ||
+      printf 'The list does not cover the name: applications do not ask the DNS of the VPN for it\n'
+    ;;
+  direct) printf 'Route now: direct, not through the VPN\n' ;;
+  esac
+  case "$fix" in
+  add) printf 'Add it to the list: fortivpn routes add --profile %s %s\n' "$profile" "$HOST" ;;
+  apply) printf 'It is in the list already, apply the list again: fortivpn routes apply --profile %s\n' "$profile" ;;
+  esac
+}
+
 cmd_check() {
-  local unit state address path="" fix="" kind
+  local unit state address path="" fix=""
   local -a usable=()
   parse_args --json -- "$@"
   [[ -z "${OPT_PROFILE+set}" ]] || error "Unknown option '--profile'"
@@ -1141,8 +1199,8 @@ cmd_check() {
   [[ "$state" == active && -n "$TUNNEL_IP" ]] || error "VPN is not connected"
 
   read_list "$(profile_of "$unit")"
-  SERVERS=() HOST_STATUS="" ADDRESSES=() HAS_IPV6="" TCP_ERROR="No address to connect to"
   if [[ "$ROUTE_KIND" == address ]]; then
+    SERVERS=() HOST_STATUS="" ADDRESSES=() HAS_IPV6=""
     usable=("$HOST")
   else
     resolve_host
@@ -1163,7 +1221,7 @@ cmd_check() {
     [[ -z "$IN_FILE" ]] || fix=apply
   fi
   # Keeps the last address it tried
-  address=""
+  address="" TCP_ERROR="No address to connect to"
   for address in "${usable[@]:0:CHECK_ADDRESSES}"; do
     if try_tcp "$address"; then
       TCP_ERROR=""
@@ -1173,48 +1231,8 @@ cmd_check() {
   # Without ppp0 the connections fail and the routes are others
   require_tunnel
 
-  [[ -z "$HAS_IPV6" ]] || printf 'Warning: %s\n' \
-    "$HOST also has IPv6 addresses: applications may use them, and then they bypass the VPN" >&2
-  if [[ -n "$OPT_JSON" ]]; then
-    jq -nc --arg host "$HOST" --argjson port "$PORT" --arg status "$HOST_STATUS" --arg servers "${SERVERS[*]}" \
-      --arg addresses "${ADDRESSES[*]}" --arg address "$address" --arg error "$TCP_ERROR" --arg path "$path" \
-      --arg listed "$LISTED" --arg fix "$fix" '
-      def nullable: if . == "" then null else . end;
-      def words: split(" ") | map(select(. != ""));
-      {target: "\($host):\($port)", host: $host, port: $port,
-       dns: {status: ($status | nullable), servers: ($servers | words), addresses: ($addresses | words)},
-       tcp: {ok: ($error == ""), address: ($address | nullable), error: ($error | nullable)},
-       path: ($path | nullable), listed: (if $listed == "" then null else $listed == "true" end),
-       fix: ($fix | nullable)}'
-  else
-    info "$HOST:$PORT"
-    case "$HOST_STATUS" in
-    "") ;;
-    TIMEOUT) printf 'DNS of the VPN: no answer\n' ;;
-    NOERROR) printf 'DNS of the VPN: NOERROR, %s\n' "${ADDRESSES[*]:-no IPv4 address}" ;;
-    *) printf 'DNS of the VPN: %s\n' "$HOST_STATUS" ;;
-    esac
-    if [[ -z "$TCP_ERROR" ]]; then
-      printf 'TCP through the VPN: connected to %s\n' "$address"
-    elif [[ -n "$address" ]]; then
-      printf 'TCP through the VPN: %s: %s\n' "$address" "$TCP_ERROR"
-    fi
-    case "$path" in
-    vpn)
-      printf 'Route now: through the VPN\n'
-      [[ "$LISTED" != false ]] ||
-        printf 'The list does not cover the name: applications do not ask the DNS of the VPN for it\n'
-      ;;
-    direct) printf 'Route now: direct, not through the VPN\n' ;;
-    esac
-    case "$fix" in
-    add) printf 'Add it to the list: fortivpn routes add --profile %s %s\n' "$(profile_of "$unit")" "$HOST" ;;
-    apply)
-      printf 'It is in the list already, apply the list again: fortivpn routes apply --profile %s\n' \
-        "$(profile_of "$unit")"
-      ;;
-    esac
-  fi
+  [[ -z "$HAS_IPV6" ]] || warn "$HOST also has IPv6 addresses: applications may use them, and then they bypass the VPN"
+  print_check "$(profile_of "$unit")" "$address" "$path" "$fix"
   [[ -z "$TCP_ERROR" ]] || exit 1
 }
 
