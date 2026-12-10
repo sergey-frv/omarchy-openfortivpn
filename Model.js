@@ -96,25 +96,25 @@ function isObject(value) {
   return !!value && typeof value === "object" && !Array.isArray(value)
 }
 
-// One JSON object of at most max characters: { data }, or { error } with
-// `what` as its subject.
+// One JSON object of at most max characters: { data }, or
+// { ok: false, error } with `what` as the subject of the error.
 function parseObject(raw, max, what) {
   var text = typeof raw === "string" ? raw.trim() : ""
-  if (text === "" || text.length > max) return { error: "empty or oversized " + what }
+  if (text === "" || text.length > max) return { ok: false, error: "empty or oversized " + what }
   var data
   try {
     data = JSON.parse(text)
   } catch (e) {
-    return { error: what + " is not JSON" }
+    return { ok: false, error: what + " is not JSON" }
   }
-  return isObject(data) ? { data: data } : { error: what + " is not an object" }
+  return isObject(data) ? { data: data } : { ok: false, error: what + " is not an object" }
 }
 
 // `fortivpn status --json`. Bad output returns ok:false and the caller keeps
 // its last state. `mode` is "full" or "split" for an up tunnel, otherwise "".
 function parseStatus(raw) {
   var parsed = parseObject(raw, MAX_RAW, "status")
-  if (parsed.error) return { ok: false, error: parsed.error }
+  if (parsed.error) return parsed
   var data = parsed.data
   var state = typeof data.state === "string" ? data.state : ""
   if (STATES.indexOf(state) === -1) return { ok: false, error: "unknown state" }
@@ -131,17 +131,15 @@ function parseStatus(raw) {
   }
 }
 
-// What a destination of the split tunnel list is: "name", "address" or
-// "subnet", or "" for anything that cannot stand in the list. Reserved ranges
-// and host bits are left to the CLI.
-function routeKind(value) {
-  if (typeof value !== "string" || value.length > 253) return ""
-  if (validIpv4(value) !== "") return "address"
+// Whether the text can stand in the split tunnel list: a name, an address or
+// a subnet. Reserved ranges and host bits are left to the CLI.
+function isRoute(value) {
+  if (typeof value !== "string" || value.length > 253) return false
+  if (validIpv4(value) !== "") return true
   var slash = value.indexOf("/")
-  if (slash !== -1) return validIpv4(value.substring(0, slash)) !== "" && /^\/\d{1,2}$/.test(value.substring(slash)) ? "subnet" : ""
-  if (!/^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(value)) return ""
+  if (slash !== -1) return validIpv4(value.substring(0, slash)) !== "" && /^\/\d{1,2}$/.test(value.substring(slash))
   // 10.0.0.256 is not a name
-  return /[a-z][^.]*$/.test(value) ? "name" : ""
+  return /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(value) && /[a-z][^.]*$/.test(value)
 }
 
 function areIpv4(list) {
@@ -149,63 +147,65 @@ function areIpv4(list) {
 }
 
 // `fortivpn routes list --json`:
-//   { ok: true, profile, split, pending, routes: [{ value, kind, addresses }] }
+//   { ok: true, split, pending, routes: [{ value, addresses }] }
 // split is a boolean; pending is "" (the tunnel follows the list), "apply"
-// (the list is not applied) or "reconnect"; kind is as of routeKind;
-// addresses are those the connected tunnel uses for a name. One bad entry
+// (the list is not applied) or "reconnect"; addresses are those the connected tunnel uses for a name. One bad entry
 // rejects the list, { ok: false, error }: a list without it would be wrong.
 function parseRoutes(raw) {
   var parsed = parseObject(raw, MAX_ROUTES_RAW, "list")
-  if (parsed.error) return { ok: false, error: parsed.error }
+  if (parsed.error) return parsed
   var data = parsed.data
-  if (validProfile(data.profile) === "" || typeof data.split !== "boolean") return { ok: false, error: "list without a profile or split" }
+  if (typeof data.split !== "boolean") return { ok: false, error: "list without split" }
   if (["", "apply", "reconnect"].indexOf(data.pending) === -1) return { ok: false, error: "unknown pending" }
   if (!Array.isArray(data.routes)) return { ok: false, error: "list without routes" }
   if (data.routes.length > MAX_ROUTES) return { ok: false, error: "more than " + MAX_ROUTES + " routes" }
   var routes = []
   for (var i = 0; i < data.routes.length; i++) {
     var route = data.routes[i]
-    if (!isObject(route) || routeKind(route.value) === "" || route.kind !== routeKind(route.value) || !areIpv4(route.addresses))
-      return { ok: false, error: "invalid route" }
-    routes.push({ value: route.value, kind: route.kind, addresses: route.addresses })
+    if (!isObject(route) || !isRoute(route.value) || !areIpv4(route.addresses)) return { ok: false, error: "invalid route" }
+    routes.push({ value: route.value, addresses: route.addresses })
   }
-  return { ok: true, profile: data.profile, split: data.split, pending: data.pending, routes: routes }
+  return { ok: true, split: data.split, pending: data.pending, routes: routes }
 }
 
 // `fortivpn check --json`:
-//   { ok: true, host, port, dns: { status, servers, addresses },
-//     tcp: { ok, address, error }, path }
+//   { ok: true, port, dns: { status, addresses },
+//     tcp: { ok, address, error }, path, listed, fix }
 // ok says that the output is a result; tcp.ok that the connection was made.
 // dns.status is the answer of the server (NOERROR, NXDOMAIN, ...), TIMEOUT
 // without one, "" when the host is an address. tcp.address is the last
 // address tried, "" when there was none. path is where applications go now:
-// "vpn", "direct", or "" without an address.
+// "vpn", "direct", or "" without an address. listed is false when the list in
+// use does not cover the name, so that applications ask another DNS for it,
+// null without a list or for an address. fix is what makes applications use
+// the VPN: "add" it to the list, "apply" the list that already has it, or "".
 function parseCheck(raw) {
   var parsed = parseObject(raw, MAX_RAW, "check")
-  if (parsed.error) return { ok: false, error: parsed.error }
+  if (parsed.error) return parsed
   var data = parsed.data
   var dns = data.dns
   var tcp = data.tcp
-  var kind = routeKind(data.host)
-  if (kind !== "name" && kind !== "address") return { ok: false, error: "check without a host" }
   if (typeof data.port !== "number" || data.port % 1 !== 0 || data.port < 1 || data.port > 65535) return { ok: false, error: "check without a port" }
-  if (!isObject(dns) || !areIpv4(dns.servers) || !areIpv4(dns.addresses)) return { ok: false, error: "check without DNS" }
+  if (!isObject(dns) || !areIpv4(dns.addresses)) return { ok: false, error: "check without DNS" }
   if (dns.status !== null && (typeof dns.status !== "string" || !/^[A-Z0-9]{1,20}$/.test(dns.status))) return { ok: false, error: "unknown DNS status" }
   if (!isObject(tcp) || typeof tcp.ok !== "boolean") return { ok: false, error: "check without TCP" }
   if (validIpv4(tcp.address) === "" && (tcp.ok || tcp.address !== null)) return { ok: false, error: "check without a TCP address" }
   if (["vpn", "direct", null].indexOf(data.path) === -1) return { ok: false, error: "unknown path" }
+  if ([true, false, null].indexOf(data.listed) === -1) return { ok: false, error: "unknown listed" }
+  if (["add", "apply", null].indexOf(data.fix) === -1) return { ok: false, error: "unknown fix" }
   return {
     ok: true,
-    host: data.host,
     port: data.port,
-    dns: { status: dns.status || "", servers: dns.servers, addresses: dns.addresses },
+    dns: { status: dns.status || "", addresses: dns.addresses },
     tcp: { ok: tcp.ok, address: tcp.address || "", error: cleanText(tcp.error, MAX_MESSAGE) },
-    path: data.path || ""
+    path: data.path || "",
+    listed: data.listed,
+    fix: data.fix || ""
   }
 }
 
 // The rows that show a result of parseCheck: [{ label, text, tone }], tone
-// "normal", "warning" or "error". DNS and TCP keep their names in every
+// "normal" or "error". DNS and TCP keep their names in every
 // language.
 function checkRows(result, tr) {
   if (!result) return []
@@ -223,8 +223,14 @@ function checkRows(result, tr) {
   else if (result.tcp.address === "") rows.push({ label: "TCP", text: t("check.tcpNoAddress", "no address to connect to"), tone: "error" })
   else rows.push({ label: "TCP", text: fill(t("check.tcpFailed", "no connection to %1: %2").replace("%2", function() { return result.tcp.error }), target), tone: "error" })
 
-  if (result.path === "vpn") rows.push({ label: t("check.route", "Route"), text: t("check.routeVpn", "through the VPN"), tone: "normal" })
-  else if (result.path === "direct") rows.push({ label: t("check.route", "Route"), text: t("check.routeDirect", "direct, not through the VPN"), tone: "warning" })
+  var route = ""
+  if (result.path === "vpn" && result.listed === false)
+    route = t("check.routeNoName", "through the VPN, but applications ask another DNS for the name: the list does not cover it")
+  else if (result.path === "vpn") route = t("check.routeVpn", "through the VPN")
+  else if (result.path === "direct" && result.fix === "apply")
+    route = t("check.routeNotApplied", "direct: it is on the list, but the tunnel does not use this address yet")
+  else if (result.path === "direct") route = t("check.routeDirect", "direct, not through the VPN")
+  if (route !== "") rows.push({ label: t("check.route", "Route"), text: route, tone: result.path === "vpn" && result.listed === false ? "error" : "normal" })
   return rows
 }
 
@@ -250,6 +256,59 @@ function cliWarnings(stderr) {
   return result
 }
 
+// What the end of a command of the CLI means for the service. `run` is
+// { exitCode, timedOut, dropped, output, errors }, dropped when nobody waits
+// for the answer any more: then there is no outcome, null. `log` is for the
+// journal of the shell.
+function runError(run, tr) {
+  return run.timedOut ? translator(tr)("error.timeout", "fortivpn did not answer in time") : cliError(run.errors, run.exitCode)
+}
+
+function unreadable(tr) {
+  return translator(tr)("error.unreadable", "fortivpn printed an answer the panel cannot read")
+}
+
+// `routes list`: { routes, error, log }. After a failure routes is `last`, the
+// list of before; the same list keeps its object: a new one would rebuild the
+// rows on the screen.
+function routesOutcome(run, last, tr) {
+  if (run.dropped) return null
+  if (run.exitCode !== 0) return { routes: last, error: runError(run, tr), log: "" }
+  var parsed = parseRoutes(run.output)
+  if (!parsed.ok) return { routes: last, error: unreadable(tr), log: parsed.error }
+  parsed.warnings = cliWarnings(run.errors)
+  return { routes: JSON.stringify(parsed) === JSON.stringify(last) ? last : parsed, error: "", log: "" }
+}
+
+// `check`: { result, error, log }. Any output is a result, also with exit
+// code 1: no connection.
+function checkOutcome(run, tr) {
+  if (run.dropped) return null
+  if (run.output.trim() === "") return { result: null, error: runError(run, tr), log: "" }
+  var parsed = parseCheck(run.output)
+  if (!parsed.ok) return { result: null, error: unreadable(tr), log: parsed.error }
+  parsed.warnings = cliWarnings(run.errors)
+  return { result: parsed, error: "", log: "" }
+}
+
+// A change of the split tunnel: { error, warnings, notice }. The panel shows
+// the error when the profile is on its screen, `shown`; otherwise the notice
+// tells it.
+function changeOutcome(run, profile, shown, tr) {
+  if (run.exitCode === 0) return { error: "", warnings: cliWarnings(run.errors), notice: null }
+  var error = run.timedOut
+    ? translator(tr)("error.changeTimeout", "The change took more than two minutes; the list shows whether it was made")
+    : cliError(run.errors, run.exitCode)
+  return { error: error, warnings: [], notice: shown ? null : { kind: "changeFailed", profile: profile, message: error } }
+}
+
+// The warnings of the last change and of the list, which repeats those about
+// lines of the profile file.
+function routesWarnings(routes, changeWarnings) {
+  var list = routes ? routes.warnings : []
+  return changeWarnings.filter(function(warning) { return list.indexOf(warning) === -1 }).concat(list)
+}
+
 // A dotted IPv4 address, or "" for anything else.
 function validIpv4(value) {
   if (typeof value !== "string" || !/^\d{1,3}(\.\d{1,3}){3}$/.test(value)) return ""
@@ -268,10 +327,10 @@ function validIp(value) {
   return value
 }
 
-// curl argv for the public address lookup; no shell, fixed URL. Through the
-// tunnel whatever the routes are: with a split tunnel they lead past it.
-function publicIpArgv() {
-  return ["curl", "-fsS", "--interface", "if!ppp0", "--max-time", "5", "--", PUBLIC_IP_URL]
+// curl argv for the public address lookup; no shell, fixed URL. The routes of
+// a split tunnel lead past it, so there the lookup is bound to the tunnel.
+function publicIpArgv(mode) {
+  return ["curl", "-fsS"].concat(mode === "split" ? ["--interface", "if!ppp0"] : [], ["--max-time", "5", "--", PUBLIC_IP_URL])
 }
 
 // What the user typed or pasted, as it may stand on a command line, which
@@ -316,7 +375,7 @@ function changeArgv(cli, profile, action, value) {
   argv.push("routes", action, "--profile", name)
   if (action === "apply") return argv
   if (action === "add" && typeof value === "string" && value.trim() !== "") return argv.concat(["--", typedTarget(value)])
-  if (action === "remove" && routeKind(value) !== "") return argv.concat(["--", value])
+  if (action === "remove" && isRoute(value)) return argv.concat(["--", value])
   return []
 }
 
@@ -582,6 +641,17 @@ function displayProfile(tracker) {
   return current || ""
 }
 
+// "full" or "split" while the tunnel is up, otherwise "".
+function tunnelMode(tracker) {
+  return tracker && tracker.last && tracker.last.state === "up" ? (tracker.last.mode || "") : ""
+}
+
+// Whether two good statuses in a row tell of one tunnel that is up. What was
+// found out through the tunnel is of no use in another one.
+function sameTunnel(last, next) {
+  return !!last && last.state === "up" && next.state === "up" && last.profile === next.profile
+}
+
 function displayMessage(tracker) {
   var t = tracker || initialTracker()
   if (t.last && t.last.state === "failed") return t.last.message || ""
@@ -642,6 +712,9 @@ function noticeArgv(notice, tr) {
   } else if (notice.kind === "keyTaken") {
     summary = fill(t("notify.keyTaken", "VPN key %1 is already taken"), validKeyChord(notice.key))
     body = fill(t("notify.keyTakenBody", "It runs: %1. Set another key: omarchy bar set sergey-frv.openfortivpn toggleKey \"SUPER + CTRL + V\""), String(notice.by || ""))
+  } else if (notice.kind === "changeFailed") {
+    summary = fill(t("notify.changeFailed", "VPN %1: the split tunnel change failed"), profile)
+    body = String(notice.message || "")
   } else if (notice.kind === "disconnected") {
     summary = profile !== "" ? fill(t("notify.disconnected", "VPN %1 disconnected"), profile) : t("notify.disconnectedNoProfile", "VPN disconnected")
   } else {
@@ -694,12 +767,15 @@ if (typeof module !== "undefined") {
     safeLoginUrl: safeLoginUrl,
     neutralizeMarkup: neutralizeMarkup,
     parseStatus: parseStatus,
-    routeKind: routeKind,
     parseRoutes: parseRoutes,
     parseCheck: parseCheck,
     checkRows: checkRows,
     cliError: cliError,
     cliWarnings: cliWarnings,
+    routesOutcome: routesOutcome,
+    checkOutcome: checkOutcome,
+    changeOutcome: changeOutcome,
+    routesWarnings: routesWarnings,
     typedTarget: typedTarget,
     checkArgv: checkArgv,
     routesArgv: routesArgv,
@@ -730,6 +806,8 @@ if (typeof module !== "undefined") {
     displayState: displayState,
     displayProfile: displayProfile,
     displayMessage: displayMessage,
+    tunnelMode: tunnelMode,
+    sameTunnel: sameTunnel,
     iconSpec: iconSpec,
     stateLabel: stateLabel,
     tooltipText: tooltipText,

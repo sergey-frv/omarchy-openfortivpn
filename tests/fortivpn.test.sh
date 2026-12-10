@@ -1848,7 +1848,12 @@ cli_setup() {
   write_stub "$SCRIPT_DIR/cli/setpriv" <<<'while [[ "$1" != -- ]]; do shift; done; shift; exec "$@"'
   write_stub "$SCRIPT_DIR/cli/ip" <<<"printf '%s' '[{\"addr_info\":[{\"local\":\"192.0.2.99\"}]}]'"
   # shellcheck disable=SC2016 # expanded by the stub
-  write_stub "$SCRIPT_DIR/cli/journalctl" <<<'id="${*: -1}"; cat "$SCRIPT_DIR/journal.${id#*=}" 2>/dev/null'
+  write_stub "$SCRIPT_DIR/cli/journalctl" <<'STUB'
+id="${*: -1}" id="${id#*=}"
+# Only the last run of a unit, as --since with the time of its start gives
+[[ "$id" != openfortivpn-split@* || "$*" == *" --since @"[0-9]* ]] || printf '%s\n' "journalctl $*" >>"$SCRIPT_DIR/refused"
+cat "$SCRIPT_DIR/journal.$id" 2>/dev/null
+STUB
   write_stub "$SCRIPT_DIR/cli/systemctl" <<'STUB'
 refuse() {
   printf '%s\n' "systemctl $*" >>"$SCRIPT_DIR/refused"
@@ -1895,7 +1900,10 @@ start)
       [[ "$ROUTE_KIND" != name ]] || NAMES+=("$value") ADDRESSES[$value]="192.0.2.30 192.0.2.4"
     done
     write_applied
-  ) 2>"$SCRIPT_DIR/journal.apply-$$" 9>/dev/null || {
+  ) 2>"$SCRIPT_DIR/journal.apply-$$" 9>/dev/null
+  status=$?
+  cp "$SCRIPT_DIR/journal.apply-$$" "$SCRIPT_DIR/journal.$unit"
+  ((status == 0)) || {
     echo "Job for $unit failed because the control process exited with error code." >&2
     echo "See \"systemctl status $unit\" and \"journalctl -xeu $unit\" for details." >&2
     exit 1
@@ -2206,6 +2214,8 @@ https://user:secret@git.example.com/?next=https://x@other.example.com git.exampl
 https://git.example.com\@other.example.com/ git.example.com
 http://192.0.2.10:8080/ 192.0.2.10
 ssh://git@git.example.com:22/repo git.example.com
+Git.example.com:8443 git.example.com
+192.0.2.10:22 192.0.2.10
 END
 
   while read -r value expected; do
@@ -2221,6 +2231,8 @@ intranet invalid route 'intranet'
 https://user:secret@intranet/?token=secret invalid route 'intranet'
 https://user:secret@[2001:db8::1]:443/ IPv6 is not supported
 2001:db8::1 invalid route '2001:db8::1'
+git.example.com:https invalid route 'git.example.com:https'
+10.0.0.0/16:443 invalid route '10.0.0.0/16:443'
 https:// invalid route ''
 10.0.0.0/a[$(touch${IFS}/tmp/x)] invalid route '10.0.0.0/a[$(touch${ifs}/tmp/x)]'
 END
@@ -2300,6 +2312,28 @@ Failed to start openfortivpn-split@lab.service: Access denied. The profile file 
   assert_eq "the file was edited meanwhile: says so" "Error: Could not apply the change to the tunnel: no. \
 ~/.config/openfortivpn-profiles.conf was changed by another program and is left as it is" "$ERR"
   pending_is "after that" apply
+}
+
+# What the root script could not do for a name does not fail the change, but the user has to know
+test_routes_warnings() {
+  cli_setup
+  tunnel_lab
+  printf '%s\n' 'warn "git.example.com has no address: only DNS lookups"' \
+    'warn "192.0.2.4 of corp.example.com already has another route: 192.0.2.4 dev docker0"' >"$SCRIPT_DIR/on-apply"
+  cli routes add git.example.com
+  assert_eq "add, the tunnel takes it with warnings: exits 0, prints them" \
+    "0 Warning: git.example.com has no address: only DNS lookups
+Warning: 192.0.2.4 of corp.example.com already has another route: 192.0.2.4 dev docker0" "$STATUS $ERR"
+  assert_eq "add, the tunnel takes it with warnings: the result" $'Added git.example.com to lab\nApplied to the tunnel' "$OUT"
+  cli routes apply
+  assert_contains "apply with warnings" "Warning: git.example.com has no address" "$ERR"
+  cli routes list
+  assert_eq "list has no warnings of the last change" "" "$ERR"
+
+  rm "$SCRIPT_DIR/on-apply"
+  echo 'rout = 10.2.0.0/16' >>"$CONFIG"
+  cli routes apply
+  assert_eq "a line of the file both scripts warn about: one warning" 1 "$(grep -c ^Warning <<<"$ERR")"
 }
 
 test_routes_apply() {
@@ -2388,11 +2422,13 @@ until_true() {
   fail "the test waited in vain for: $*"
 }
 
-# Makes the next change wait in the unit until the file release exists
+# Makes the next change wait in the unit until the file release exists, or until an interrupted test has removed the
+# directory
 hold_apply() {
   rm -f "${SCRIPT_DIR:?}/applying" "${SCRIPT_DIR:?}/release"
   # shellcheck disable=SC2016 # expanded by the stub
-  echo ': >"$SCRIPT_DIR/applying"; until [[ -e "$SCRIPT_DIR/release" ]]; do sleep 0.02; done' >"$SCRIPT_DIR/on-apply"
+  echo ': >"$SCRIPT_DIR/applying"
+    while [[ -e "$SCRIPT_DIR/applying" && ! -e "$SCRIPT_DIR/release" ]]; do sleep 0.02; done' >"$SCRIPT_DIR/on-apply"
 }
 
 waits_for_lock() { pgrep -s "$1" -x flock >/dev/null; }
@@ -2756,7 +2792,9 @@ test_check_arguments() {
   assert_contains "the help names check" "check <name, IPv4 address, host:port or URL>" "$OUT"
 }
 
-# In the result tests git.example.com is the name that is asked for
+# In the result tests git.example.com is the name that is asked for. The list of lab does not cover it, but that of
+# list_git does
+list_git() { sed -i 's/corp\.example\.com/example.com/' "$STATE/lab/applied"; }
 check_git() { check --json git.example.com; }
 
 test_check_result() {
@@ -2764,12 +2802,13 @@ test_check_result() {
   local servers='"servers":["10.0.0.53","10.0.0.54"]'
   local dig="dig -r -b 192.0.2.99 @10.0.0.53 +time=2 +tries=1 +noall +comments +answer -q git.example.com -t"
   check_setup
+  list_git
   answer git.example.com NOERROR 10.2.0.10
   echo ok >"$SCRIPT_DIR/tcp/10.2.0.10"
 
   # The stub ends with code 48 and a non-zero time_connect, as the real curl does
   check_git
-  assert_eq "check, through the VPN" "0 $start"'{"status":"NOERROR",'"$servers"',"addresses":["10.2.0.10"]},"tcp":{"ok":true,"address":"10.2.0.10","error":null},"path":"vpn"}' \
+  assert_eq "check, through the VPN" "0 $start"'{"status":"NOERROR",'"$servers"',"addresses":["10.2.0.10"]},"tcp":{"ok":true,"address":"10.2.0.10","error":null},"path":"vpn","listed":true,"fix":null}' \
     "$STATUS $OUT$ERR"
   assert_eq "check: asks from the address of the tunnel" "$dig A"$'\n'"$dig AAAA" "$(grep ^dig <<<"$SENT")"
   assert_eq "check: one connection" 1 "$(grep -c ^curl <<<"$SENT")"
@@ -2781,8 +2820,8 @@ Route now: through the VPN" "$STATUS $OUT$ERR"
 
   echo 10.2.0.10 >"$SCRIPT_DIR/direct"
   check_git
-  assert_eq "check, an address outside the list: the path is direct" "0 true direct" \
-    "$STATUS$ERR $(jq -r '"\(.tcp.ok) \(.path)"' <<<"$OUT")"
+  assert_eq "check, an address outside the list: the path is direct" "0 true direct true add" \
+    "$STATUS$ERR $(jq -r '"\(.tcp.ok) \(.path) \(.listed) \(.fix)"' <<<"$OUT")"
   check git.example.com
   assert_eq "check as text, direct: names the command that adds it" "0 git.example.com:443
 DNS of the VPN: NOERROR, 10.2.0.10
@@ -2792,7 +2831,7 @@ Add it to the list: fortivpn routes add --profile lab git.example.com" "$STATUS 
 
   # An address needs no DNS
   check --json 10.2.0.10:22
-  assert_eq "check of an address" '0 {"target":"10.2.0.10:22","host":"10.2.0.10","port":22,"dns":{"status":null,"servers":[],"addresses":[]},"tcp":{"ok":true,"address":"10.2.0.10","error":null},"path":"direct"}' "$STATUS $OUT$ERR"
+  assert_eq "check of an address" '0 {"target":"10.2.0.10:22","host":"10.2.0.10","port":22,"dns":{"status":null,"servers":[],"addresses":[]},"tcp":{"ok":true,"address":"10.2.0.10","error":null},"path":"direct","listed":null,"fix":"add"}' "$STATUS $OUT$ERR"
   assert_not_contains "check of an address: no DNS query" dig "$SENT"
   check 10.2.0.10:22
   assert_eq "check of an address as text" "0 10.2.0.10:22
@@ -2803,7 +2842,7 @@ Add it to the list: fortivpn routes add --profile lab 10.2.0.10" "$STATUS $OUT$E
 
   echo "Connection refused" >"$SCRIPT_DIR/tcp/10.2.0.10"
   check_git
-  assert_eq "check, the connection is refused" "1 $start"'{"status":"NOERROR",'"$servers"',"addresses":["10.2.0.10"]},"tcp":{"ok":false,"address":"10.2.0.10","error":"Connection refused"},"path":"vpn"}' \
+  assert_eq "check, the connection is refused" "1 $start"'{"status":"NOERROR",'"$servers"',"addresses":["10.2.0.10"]},"tcp":{"ok":false,"address":"10.2.0.10","error":"Connection refused"},"path":"vpn","listed":true,"fix":null}' \
     "$STATUS $OUT$ERR"
   check git.example.com
   assert_eq "check as text, the connection is refused" \
@@ -2818,8 +2857,77 @@ Add it to the list: fortivpn routes add --profile lab 10.2.0.10" "$STATUS $OUT$E
     "$STATUS$ERR $(jq -r '"\(.tcp.address) \(.tcp.error)"' <<<"$OUT")"
 }
 
+# What the applied list and the profile file mean for a name
+test_check_list() {
+  local add="Add it to the list: fortivpn routes add --profile lab"
+  local apply="It is in the list already, apply the list again: fortivpn routes apply --profile lab"
+  check_setup
+  answer git.example.com NOERROR 10.0.0.10
+  answer corp.example.com NOERROR 10.2.0.10
+  answer a.corp.example.com NOERROR 10.0.0.10
+  answer notcorp.example.com NOERROR 10.0.0.10
+  echo ok | tee "$SCRIPT_DIR/tcp/10.2.0.10" >"$SCRIPT_DIR/tcp/10.0.0.10"
+
+  # The subnet of the list holds the address, but applications look the name up elsewhere
+  check_git
+  assert_eq "check, only the address is in the list" "0 vpn false add" \
+    "$STATUS$ERR $(jq -r '"\(.path) \(.listed) \(.fix)"' <<<"$OUT")"
+  check git.example.com
+  assert_eq "check as text, only the address is in the list" "0 Route now: through the VPN
+The list does not cover the name: applications do not ask the DNS of the VPN for it
+$add git.example.com" "$STATUS$ERR $(tail -n 3 <<<"$OUT")"
+  check --json notcorp.example.com
+  assert_eq "check, a name that only ends like one of the list" "false add" "$(jq -r '"\(.listed) \(.fix)"' <<<"$OUT")"
+  check --json a.corp.example.com
+  assert_eq "check, a subdomain of a name of the list" "vpn true null" \
+    "$(jq -r '"\(.path) \(.listed) \(.fix)"' <<<"$OUT")"
+  check --json 10.0.0.10
+  assert_eq "check, an address needs no DNS" "vpn null null" "$(jq -r '"\(.path) \(.listed) \(.fix)"' <<<"$OUT")"
+
+  # The name has got a new address, and the refresh has not come yet
+  printf '%s\n' 10.2.0.10 10.0.0.10 >"$SCRIPT_DIR/direct"
+  check --json corp.example.com
+  assert_eq "check, a name of the list with a new address" "direct true apply" \
+    "$(jq -r '"\(.path) \(.listed) \(.fix)"' <<<"$OUT")"
+  check corp.example.com
+  assert_eq "check as text, a name of the list with a new address" "0 Route now: direct, not through the VPN
+$apply" "$STATUS$ERR $(tail -n 2 <<<"$OUT")"
+  check a.corp.example.com
+  assert_eq "check as text, the list does not cover the addresses of a subdomain" \
+    "Route now: direct, not through the VPN"$'\n'"$add a.corp.example.com" "$(tail -n 2 <<<"$OUT")"
+  check git.example.com
+  assert_eq "check as text, neither the name nor the address is in the list" \
+    "Route now: direct, not through the VPN"$'\n'"$add git.example.com" "$(tail -n 2 <<<"$OUT")"
+
+  # The file is ahead of the tunnel: adding the name once more would change nothing
+  sed -i 's/corp\.example\.com/other.example.com/' "$STATE/lab/applied"
+  check --json corp.example.com
+  assert_eq "check, the file has the name, the tunnel does not" "false apply" "$(jq -r '"\(.listed) \(.fix)"' <<<"$OUT")"
+
+  # No list in use: DNS of every name goes through the VPN
+  : >"$SCRIPT_DIR/direct"
+  tunnel lab active "managed run-1" "split false"
+  check_git
+  assert_eq "check with a full tunnel" "vpn null null" "$(jq -r '"\(.path) \(.listed) \(.fix)"' <<<"$OUT")"
+  tunnel lab active "legacy run-1"
+  check_git
+  assert_eq "check with a tunnel without the split mode" "vpn null null" \
+    "$(jq -r '"\(.path) \(.listed) \(.fix)"' <<<"$OUT")"
+}
+
+# A profile file with a mistake does not prevent a check
+test_check_invalid_file() {
+  check_setup
+  list_git
+  answer git.example.com NOERROR 10.2.0.10
+  echo 10.2.0.10 >"$SCRIPT_DIR/direct"
+  echo 'route = 10.0.0.1/16' >>"$CONFIG"
+  cli check --json git.example.com
+  assert_eq "check, the profile file is invalid" " direct add" "$ERR $(jq -r '"\(.path) \(.fix)"' <<<"$OUT")"
+}
+
 test_check_dns() {
-  local empty='"servers":["10.0.0.53","10.0.0.54"],"addresses":[]},"tcp":{"ok":false,"address":null,"error":"No address to connect to"},"path":null}'
+  local empty='"servers":["10.0.0.53","10.0.0.54"],"addresses":[]},"tcp":{"ok":false,"address":null,"error":"No address to connect to"},"path":null,"listed":false,"fix":null}'
   check_setup
   answer git.example.com NXDOMAIN
   check_git
@@ -3038,6 +3146,7 @@ test_routes_change
 test_routes_values
 test_split_command
 test_routes_apply_fails
+test_routes_warnings
 test_routes_apply
 test_routes_system_part
 test_routes_signals
@@ -3047,6 +3156,8 @@ test_usage_split
 test_check_target
 test_check_arguments
 test_check_result
+test_check_list
+test_check_invalid_file
 test_check_dns
 test_check_addresses
 test_check_tunnel

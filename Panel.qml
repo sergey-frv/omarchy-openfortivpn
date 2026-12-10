@@ -56,6 +56,9 @@ Panel {
   // profile's VPN answers differently.
   readonly property bool checkable: vpn.installed && viewState === "up" && vpn.profile === screenProfile
   readonly property bool editable: vpn.routes !== null && !vpn.changing
+  // To add what is on the list already would change nothing; its button then
+  // applies the list again.
+  readonly property bool listedAlready: vpn.checkResult !== null && vpn.checkResult.fix === "apply"
   // Cursor of the screen, by name: the list is read again while it is open,
   // and the cursor must stay on its row. A row is "route:" and its value.
   property string screenCursor: "split"
@@ -162,6 +165,7 @@ Panel {
     else if (key === "apply") changeRoutes("apply", "")
     else if (key === "field") screen.field.forceActiveFocus()
     else if (key === "check") checkTyped()
+    else if (key === "add" && listedAlready) changeRoutes("apply", "")
     else if (key === "add" && changeRoutes("add", screen.field.text)) screen.adding = true
   }
 
@@ -269,6 +273,7 @@ Panel {
     readonly property bool changing: false
     readonly property string changeProfile: ""
     readonly property string changeError: ""
+    readonly property var changeWarnings: []
     readonly property bool checking: false
     readonly property var checkResult: null
     readonly property string checkError: ""
@@ -442,7 +447,7 @@ Panel {
                 // the address chip, so both texts share a line.
                 Item {
                   visible: uptimeText.text !== ""
-                  implicitWidth: uptimeText.implicitWidth + Style.space(10)
+                  implicitWidth: Math.ceil(uptimeText.implicitWidth) + Style.space(10)
                   implicitHeight: uptimeText.implicitHeight + Style.space(4)
 
                   Text {
@@ -482,7 +487,7 @@ Panel {
             }
           }
 
-          // The address the internet sees while the tunnel is up.
+          // The address the internet sees behind the tunnel while it is up.
           RowLayout {
             visible: root.viewState === "up" && vpn.publicIpLookup
             width: parent.width
@@ -797,7 +802,7 @@ Panel {
 
     MessageLabel {
       visible: text !== ""
-      text: vpn.routes ? vpn.routes.warnings.join("\n") : ""
+      text: Model.routesWarnings(vpn.routes, vpn.changeProfile === root.screenProfile ? vpn.changeWarnings : []).join("\n")
       color: root.dim
     }
 
@@ -911,7 +916,7 @@ Panel {
         Button {
           enabled: checkButtons.ready && root.editable
           opacity: enabled ? 1 : 0.5
-          text: catalog.t("check.add").arg(root.screenProfile)
+          text: root.listedAlready ? catalog.t("check.apply") : catalog.t("check.add").arg(root.screenProfile)
           bordered: true
           foreground: root.foreground
           fontFamily: root.fontFamily
@@ -955,7 +960,7 @@ Panel {
             wrapMode: Text.WrapAtWordBoundaryOrAnywhere
             maximumLineCount: 4
             elide: Text.ElideRight
-            color: modelData.tone === "error" ? root.urgent : (modelData.tone === "warning" ? root.warning : (modelData.tone === "normal" ? root.foreground : root.dim))
+            color: modelData.tone === "error" ? root.urgent : (modelData.tone === "normal" ? root.foreground : root.dim)
             Layout.fillWidth: modelData.tone !== ""
             Layout.alignment: Qt.AlignTop
           }
@@ -1087,7 +1092,8 @@ Panel {
     property string tooltip: ""
     signal activated()
 
-    implicitWidth: chipText.implicitWidth + Style.space(10)
+    // Whole pixels: a fraction would push the right border off the edge.
+    implicitWidth: Math.ceil(chipText.implicitWidth) + Style.space(10)
     implicitHeight: chipText.implicitHeight + Style.space(4)
     color: chipMouse.containsMouse ? root.hoverFill : "transparent"
     borderSpec: Border.controlSpec(chipMouse.containsMouse ? "hover" : "normal", root.foreground, Commons.Color.accent)

@@ -48,10 +48,11 @@ Item {
   readonly property string tunnelIp: tracker.last && tracker.last.state === "up" ? (tracker.last.ip || "") : ""
   readonly property int tunnelSince: tracker.last && tracker.last.state === "up" ? (tracker.last.since || 0) : 0
   // "full" or "split" while the tunnel is up, otherwise "".
-  readonly property string tunnelMode: tracker.last && tracker.last.state === "up" ? (tracker.last.mode || "") : ""
+  readonly property string tunnelMode: Model.tunnelMode(tracker)
   readonly property bool notifyOnConnect: setting("notifyOnConnect", true) !== false
-  // The address the internet sees while the tunnel is up, from one lookup per
-  // connect (see refreshPublicIp); off with the publicIpLookup setting.
+  // The address the internet sees behind the tunnel while it is up, from one
+  // lookup per connect (see refreshPublicIp); off with the publicIpLookup
+  // setting. With a split tunnel other traffic has another address.
   readonly property bool publicIpLookup: setting("publicIpLookup", true) !== false
   property string publicIp: ""
   property bool publicIpChecked: false
@@ -66,9 +67,6 @@ Item {
   // is playing out, so the drop it causes does not notify.
   property bool expectingDrop: false
   property bool _profilesWanted: true
-  property string _statusOutput: ""
-  property string _statusError: ""
-  property string _profilesOutput: ""
 
   // Split tunnel list of one profile: the panel names it with showRoutes(),
   // and the list is then read again with every status until showRoutes("").
@@ -80,11 +78,13 @@ Item {
   property string routesError: ""
   property bool _routesOutdated: false
 
-  // A change of the split tunnel, see changeRoutes(). changeError stays until
-  // the next change or showRoutes(); it belongs to changeProfile.
+  // A change of the split tunnel, see changeRoutes(). changeError and
+  // changeWarnings stay until the next change or showRoutes(); they belong to
+  // changeProfile.
   readonly property bool changing: changeProcess.running
   property string changeProfile: ""
   property string changeError: ""
+  property var changeWarnings: []
 
   // A check of an address through the VPN, see checkAddress(). checkResult is
   // what Model.parseCheck returns, with `warnings`, or null. checkError says
@@ -124,7 +124,6 @@ Item {
     // installed" instead of polling a missing binary.
     checkProcess.command = ["test", "-x", root.cliPath]
     checkProcess.running = true
-    if (!pollWatchdog.running) pollWatchdog.start()
   }
 
   function refreshProfiles() {
@@ -135,7 +134,6 @@ Item {
     if (profilesProcess.running) return
     profilesProcess.command = [root.cliPath, "profiles", "--json"]
     profilesProcess.running = true
-    if (!pollWatchdog.running) pollWatchdog.start()
   }
 
   function startStatus() {
@@ -152,7 +150,7 @@ Item {
       return
     }
     var prevState = root.vpnState
-    var prevProfile = root.tracker.last ? root.tracker.last.profile : ""
+    var sameTunnel = Model.sameTunnel(root.tracker.last, parsed)
     var step = Model.reduceStatus(root.tracker, parsed, root.expectingDrop)
     root.tracker = step.tracker
     root.lastError = ""
@@ -162,10 +160,10 @@ Item {
     }
     notify(step.notice)
     // A new tunnel, or another profile's, routes differently: look again.
-    if (parsed.state === "up" && (prevState !== "up" || prevProfile !== parsed.profile)) refreshPublicIp(true)
-    else if (parsed.state !== "up") clearPublicIp()
+    if (parsed.state !== "up") clearPublicIp()
+    else if (!sameTunnel) refreshPublicIp(true)
     // A result belongs to the tunnel it went through.
-    if (parsed.state !== "up" || prevProfile !== parsed.profile) root.checkResult = null
+    if (!sameTunnel) root.checkResult = null
     // What is left to apply and the addresses of the names depend on the
     // tunnel, and the list can be changed in a terminal too.
     refreshRoutes()
@@ -177,11 +175,16 @@ Item {
     root.routesProfile = Model.validProfile(name)
     root.routes = null
     root.routesError = ""
-    if (!changeProcess.running) root.changeError = ""
+    if (!changeProcess.running) forgetChange()
     // The end of the old read starts the new one.
     root._routesOutdated = routesProcess.running
     routesProcess.running = false
     refreshRoutes()
+  }
+
+  function forgetChange() {
+    root.changeError = ""
+    root.changeWarnings = []
   }
 
   function refreshRoutes() {
@@ -197,13 +200,14 @@ Item {
   // list, "apply", "on" and "off". False when nothing was started: another
   // change is running, or there is nothing to do. `changing` is true until the
   // CLI has applied the change or undone it, then changeError is "" or the
-  // reason, and the list is read again.
+  // reason, and the list is read again. When showRoutes() has left the profile
+  // by then, a notification tells the reason.
   function changeRoutes(name, action, value) {
     if (!root.installed || changeProcess.running) return false
     var argv = Model.changeArgv(root.cliPath, name, action, value)
     if (argv.length === 0) return false
     root.changeProfile = name
-    root.changeError = ""
+    forgetChange()
     root._routesOutdated = routesProcess.running
     changeProcess.command = argv
     changeProcess.running = true
@@ -238,7 +242,7 @@ Item {
   function refreshPublicIp(force) {
     if (!root.publicIpLookup || root.vpnState !== "up" || publicIpProcess.running) return
     if (!force && !Model.publicIpStale(root._publicIpAt, Date.now())) return
-    publicIpProcess.command = Model.publicIpArgv()
+    publicIpProcess.command = Model.publicIpArgv(root.tunnelMode)
     publicIpProcess.running = true
   }
 
@@ -414,25 +418,9 @@ Item {
     onTriggered: root.expectingDrop = false
   }
 
-  Timer {
-    // Every poll is skipped while its own process still runs, so one that
-    // hangs would stop the widget refreshing for good. Reap it well inside
-    // the fast poll cadence's patience.
-    id: pollWatchdog
-    interval: 10000
-    repeat: false
-    onTriggered: {
-      if (checkProcess.running) checkProcess.running = false
-      if (statusProcess.running) statusProcess.running = false
-      if (profilesProcess.running) profilesProcess.running = false
-    }
-  }
-
-  Process {
+  CliProcess {
     id: checkProcess
-    running: false
-    command: []
-    onExited: function(exitCode) {
+    onFinished: function(exitCode) {
       var wasInstalled = root.installed
       root.installed = exitCode === 0
       root.installChecked = true
@@ -450,21 +438,11 @@ Item {
     }
   }
 
-  Process {
+  CliProcess {
     id: statusProcess
-    running: false
-    command: []
-    stdout: StdioCollector { id: statusStdout; waitForEnd: true; onStreamFinished: root._statusOutput = text }
-    stderr: StdioCollector { id: statusStderr; waitForEnd: true; onStreamFinished: root._statusError = text }
-    onStarted: {
-      root._statusOutput = ""
-      root._statusError = ""
-    }
-    onExited: function(exitCode) {
-      var stdout = String(statusStdout.text || root._statusOutput || "")
-      var stderr = String(statusStderr.text || root._statusError || "")
-      if (exitCode === 0) root.applyStatus(stdout)
-      else root.lastError = Model.cleanText(stderr || ("exit " + exitCode), 200)
+    onFinished: function(exitCode, output, errors) {
+      if (exitCode === 0) root.applyStatus(output)
+      else root.lastError = Model.cleanText(errors || ("exit " + exitCode), 200)
     }
   }
 
@@ -483,22 +461,18 @@ Item {
     }
   }
 
-  Process {
+  CliProcess {
     id: profilesProcess
-    running: false
-    command: []
-    stdout: StdioCollector { id: profilesStdout; waitForEnd: true; onStreamFinished: root._profilesOutput = text }
-    onStarted: root._profilesOutput = ""
-    onExited: function(exitCode) {
+    onFinished: function(exitCode, output) {
       if (exitCode !== 0) return
-      var parsed = Model.parseProfiles(String(profilesStdout.text || root._profilesOutput || ""))
+      var parsed = Model.parseProfiles(output)
       // Bad output keeps the last list.
       if (parsed.ok) root.profiles = parsed.profiles
     }
   }
 
-  // A command of the CLI with a timeout of its own: pollWatchdog may end a
-  // process right after its start, or a check in the middle.
+  // A command with a timeout of its own: each one is skipped while the one
+  // before still runs, so one that hangs would stop the widget for good.
   component CliProcess: Process {
     id: cli
     property int timeoutMs: 10000
@@ -524,37 +498,25 @@ Item {
     }
   }
 
-  function cliFailure(process, exitCode, errors) {
-    return process.timedOut ? tr("error.timeout", "fortivpn did not answer in time") : Model.cliError(errors, exitCode)
-  }
-
-  function unreadable(error) {
-    console.warn("sergey-frv.openfortivpn", error)
-    return tr("error.unreadable", "fortivpn printed an answer the panel cannot read")
+  // How a command ended, for the outcome functions of Model.js.
+  function runOf(process, dropped, exitCode, output, errors) {
+    return { exitCode: exitCode, timedOut: process.timedOut, dropped: dropped, output: output, errors: errors }
   }
 
   CliProcess {
     id: routesProcess
     onFinished: function(exitCode, output, errors) {
-      // Another profile was chosen or the list was changed meanwhile.
-      if (root._routesOutdated) {
-        root._routesOutdated = false
+      var run = root.runOf(routesProcess, root._routesOutdated, exitCode, output, errors)
+      var outcome = Model.routesOutcome(run, root.routes, root.tr)
+      root._routesOutdated = false
+      if (!outcome) {
+        // Another profile was chosen or the list was changed meanwhile.
         root.refreshRoutes()
         return
       }
-      if (exitCode !== 0) {
-        root.routesError = root.cliFailure(routesProcess, exitCode, errors)
-        return
-      }
-      var parsed = Model.parseRoutes(output)
-      if (!parsed.ok) {
-        root.routesError = root.unreadable(parsed.error)
-        return
-      }
-      parsed.warnings = Model.cliWarnings(errors)
-      // The same list keeps its object: a new one rebuilds the rows on screen.
-      if (JSON.stringify(parsed) !== JSON.stringify(root.routes)) root.routes = parsed
-      root.routesError = ""
+      if (outcome.log !== "") console.warn("sergey-frv.openfortivpn", outcome.log)
+      root.routes = outcome.routes
+      root.routesError = outcome.error
     }
   }
 
@@ -566,14 +528,13 @@ Item {
     // Model.changeArgv), and the list shows what has become of the change.
     timeoutMs: 120000
     onFinished: function(exitCode, output, errors) {
-      if (exitCode === 0) {
-        // Its route may be another one now.
-        root.checkResult = null
-      } else if (changeProcess.timedOut) {
-        root.changeError = root.tr("error.changeTimeout", "The change took more than two minutes; the list shows whether it was made")
-      } else {
-        root.changeError = Model.cliError(errors, exitCode)
-      }
+      var run = root.runOf(changeProcess, false, exitCode, output, errors)
+      var outcome = Model.changeOutcome(run, root.changeProfile, root.routesProfile === root.changeProfile, root.tr)
+      root.changeError = outcome.error
+      root.changeWarnings = outcome.warnings
+      root.notify(outcome.notice)
+      // Its route may be another one now.
+      if (outcome.error === "") root.checkResult = null
       root.refreshRoutes()
       // The mode of the tunnel
       delayedRefresh.restart()
@@ -588,19 +549,11 @@ Item {
     // further server 4 s.
     timeoutMs: 60000
     onFinished: function(exitCode, output, errors) {
-      if (dropped) return
-      // Any output is a result, also with exit code 1: no connection.
-      if (output.trim() === "") {
-        root.checkError = root.cliFailure(vpnCheckProcess, exitCode, errors)
-        return
-      }
-      var parsed = Model.parseCheck(output)
-      if (!parsed.ok) {
-        root.checkError = root.unreadable(parsed.error)
-        return
-      }
-      parsed.warnings = Model.cliWarnings(errors)
-      root.checkResult = parsed
+      var outcome = Model.checkOutcome(root.runOf(vpnCheckProcess, dropped, exitCode, output, errors), root.tr)
+      if (!outcome) return
+      if (outcome.log !== "") console.warn("sergey-frv.openfortivpn", outcome.log)
+      root.checkError = outcome.error
+      root.checkResult = outcome.result
     }
   }
 }

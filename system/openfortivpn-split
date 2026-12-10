@@ -542,7 +542,7 @@ set_link() {
 }
 
 # set_dns: the domains and the default-route setting of the tunnel. ~corp.example.com also covers the subdomains. The
-# cache is flushed only after a change: refresh runs every minute
+# cache is flushed only after a change: refresh runs every 45 s
 set_dns() {
   local default_route=yes
   local -a domains=("~.")

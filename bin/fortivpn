@@ -614,8 +614,8 @@ cmd_log() {
 #  Split tunnel list
 # ────────────────────────────────────────────────────────────────────────────────
 
-# `routes` and `split` exit with 0 or 1. With 1, stderr holds one line with the reason; with 0, it holds only warnings
-# about lines of the profile file.
+# `routes` and `split` exit with 0 or 1. With 1, stderr holds one line with the reason; with 0, it holds only warnings:
+# about lines of the profile file and about names the tunnel could not fully take.
 
 # Reads the parser and editor of the profile file. Only these commands need it
 load_profiles_lib() {
@@ -715,12 +715,14 @@ read_settings() {
   profile_settings "$1" <"$file" || error "$file:$PROFILES_ERROR"
 }
 
-# read_pending <profile>: read_tunnel and read_settings with the warnings printed. Sets PENDING to what is left to do
-# until the tunnel follows the profile file: nothing, apply or reconnect. APPLIED is the state file of the tunnel
+# read_pending <profile>: read_tunnel and read_settings with their warnings and those of apply_file printed. Sets
+# PENDING to what is left to do until the tunnel follows the profile file: nothing, apply or reconnect. APPLIED is the
+# state file of the tunnel
 read_pending() {
   local route wanted warning
   read_tunnel "$1"
   read_settings "$1"
+  for warning in "${APPLY_WARNINGS[@]}"; do printf 'Warning: %s\n' "$warning" >&2; done
   for warning in "${PROFILES_WARNINGS[@]}"; do printf 'Warning: %s:%s\n' "$PROFILES_FILE" "$warning" >&2; done
   PENDING="" APPLIED=""
   if [[ "$TUNNEL" == legacy ]]; then
@@ -784,12 +786,24 @@ lock_profiles() {
     error "Another fortivpn command is still changing the profiles, try again later"
 }
 
-# apply_file <profile>: applies the profile file to the connected tunnel and waits for the result. Returns 1 and sets
-# APPLY_ERROR to the reason; the tunnel is then as it was before. Prints nothing
+APPLY_WARNINGS=()
+
+# apply_file <profile>: applies the profile file to the connected tunnel and waits for the result. Sets APPLY_WARNINGS.
+# Returns 1 and sets APPLY_ERROR to the reason; the tunnel is then as it was before. Prints nothing
 apply_file() {
-  local unit="openfortivpn-split@$1.service" old invocation result
+  local unit="openfortivpn-split@$1.service" old invocation result start line
   old="$(unit_property "$unit" InvocationID)"
-  APPLY_ERROR="$("${SYSTEMCTL[@]}" start "$unit" 2>&1)" && return 0
+  start="$(date +%s.%N)"
+  if APPLY_ERROR="$("${SYSTEMCTL[@]}" start "$unit" 2>&1)"; then
+    # Let journald write the last lines. By time: systemd forgets the invocation of a unit that has succeeded
+    sleep 0.5
+    while read -r line; do
+      # openfortivpn-split pads the prefix. read_pending prints the warnings about lines of the profile file
+      [[ ! "$line" =~ ^WARN:\ *(.*)$ || "${BASH_REMATCH[1]}" == "$PROFILES_FILE:"* ]] ||
+        APPLY_WARNINGS+=("${BASH_REMATCH[1]}")
+    done < <(journalctl --no-pager -q -o cat --since "@$start" "_SYSTEMD_UNIT=$unit" 2>/dev/null)
+    return 0
+  fi
 
   invocation="$(unit_property "$unit" InvocationID)"
   if [[ -n "$invocation" && "$invocation" != "$old" ]]; then
@@ -833,13 +847,16 @@ change_profile() {
   fi
 }
 
-# route_value <text>: sets VALUE to the form of the profile file: in lower case, of a URL only the host. URL_PORT is the
-# port of the URL as it stands there, empty without one
+# route_value <text>: sets VALUE to the form of the profile file: in lower case, of a URL or <host>:<port> only the
+# host. URL_PORT is the port of the URL as it stands there, empty without one
 route_value() {
   # Lower case in ASCII only: in a UTF-8 locale the Kelvin sign would become a k
   local LC_ALL=C
   VALUE="${1,,}" URL_PORT=""
-  [[ "$VALUE" == *://* ]] || return 0
+  if [[ "$VALUE" != *://* ]]; then
+    [[ ! "$VALUE" =~ ^([^:/]+):[0-9]+$ ]] || VALUE="${BASH_REMATCH[1]}"
+    return 0
+  fi
   VALUE="${VALUE#*://}"
   # Browsers take \ for /
   VALUE="${VALUE%%[/?#\\]*}"
@@ -914,7 +931,10 @@ cmd_routes() {
   select_profile
 
   case "$action" in
-  list) routes_list ;;
+  list)
+    routes_list
+    return
+    ;;
   add)
     route_value "${ARGS[0]}"
     change_profile "$PROFILE" profiles_add_route "$VALUE"
@@ -923,15 +943,11 @@ cmd_routes() {
     else
       info "$VALUE is already in the list of $PROFILE"
     fi
-    read_pending "$PROFILE"
-    print_effect "$PROFILE"
     ;;
   remove)
     route_value "${ARGS[0]}"
     change_profile "$PROFILE" profiles_remove_route "$VALUE"
     success "Removed $VALUE from $PROFILE"
-    read_pending "$PROFILE"
-    print_effect "$PROFILE"
     ;;
   apply)
     check_system_part
@@ -942,10 +958,10 @@ cmd_routes() {
       read_settings "$PROFILE"
       apply_file "$PROFILE" || error "Could not apply the profile file to the tunnel: $APPLY_ERROR"
     fi
-    read_pending "$PROFILE"
-    print_effect "$PROFILE"
     ;;
   esac
+  read_pending "$PROFILE"
+  print_effect "$PROFILE"
 }
 
 cmd_split() {
@@ -1087,8 +1103,32 @@ try_tcp() {
   return 1
 }
 
+# read_list <profile>: sets LISTED to what the list of the connected tunnel means for DNS: true when it holds HOST or a
+# parent domain, so that applications ask the DNS of the VPN for the name, false when not, empty without a list and for
+# an address. IN_FILE is 1 when the profile file holds HOST itself
+read_list() {
+  local applied="" kind value
+  # profile_settings sets it too
+  local ROUTE_KIND="$ROUTE_KIND"
+  LISTED="" IN_FILE=""
+  if [[ "$ROUTE_KIND" == name &&
+    "$(run_mode "$1" "$(unit_property "$(unit_of "$1")" InvocationID)")" == managed ]]; then
+    applied="$(cat "$SPLIT_RUN_DIR/$1/applied" 2>/dev/null)" || true
+  fi
+  while read -r kind value _; do
+    case "$kind $value" in
+    "split true") LISTED=false ;;
+    "route "*) [[ -z "$LISTED" || ".$HOST" != *".$value" ]] || LISTED=true ;;
+    esac
+  done <<<"$applied"
+
+  # Only for the advice: a file with a mistake is not the concern of this command
+  [[ -f "$PROFILES_FILE" && -r "$PROFILES_FILE" ]] && profile_settings "$1" <"$PROFILES_FILE" || return 0
+  for value in "${PROFILE_ROUTES[@]}"; do [[ "$value" != "$HOST" ]] || IN_FILE=1; done
+}
+
 cmd_check() {
-  local unit state address path="" connected=""
+  local unit state address path="" fix="" kind
   local -a usable=()
   parse_args --json -- "$@"
   [[ -z "${OPT_PROFILE+set}" ]] || error "Unknown option '--profile'"
@@ -1100,6 +1140,7 @@ cmd_check() {
   TUNNEL_IP="$(tunnel_ip)"
   [[ "$state" == active && -n "$TUNNEL_IP" ]] || error "VPN is not connected"
 
+  read_list "$(profile_of "$unit")"
   SERVERS=() HOST_STATUS="" ADDRESSES=() HAS_IPV6="" TCP_ERROR="No address to connect to"
   if [[ "$ROUTE_KIND" == address ]]; then
     usable=("$HOST")
@@ -1116,11 +1157,16 @@ cmd_check() {
     path=vpn
     through_vpn "$address" || { path=direct; break; }
   done
+  # What makes applications use the VPN for it. Adding what the file already holds would change nothing
+  if [[ "$path" == direct || ("$path" == vpn && "$LISTED" == false) ]]; then
+    fix=add
+    [[ -z "$IN_FILE" ]] || fix=apply
+  fi
   # Keeps the last address it tried
   address=""
   for address in "${usable[@]:0:CHECK_ADDRESSES}"; do
     if try_tcp "$address"; then
-      connected=1 TCP_ERROR=""
+      TCP_ERROR=""
       break
     fi
   done
@@ -1131,13 +1177,15 @@ cmd_check() {
     "$HOST also has IPv6 addresses: applications may use them, and then they bypass the VPN" >&2
   if [[ -n "$OPT_JSON" ]]; then
     jq -nc --arg host "$HOST" --argjson port "$PORT" --arg status "$HOST_STATUS" --arg servers "${SERVERS[*]}" \
-      --arg addresses "${ADDRESSES[*]}" --arg address "$address" --arg error "$TCP_ERROR" --arg path "$path" '
+      --arg addresses "${ADDRESSES[*]}" --arg address "$address" --arg error "$TCP_ERROR" --arg path "$path" \
+      --arg listed "$LISTED" --arg fix "$fix" '
       def nullable: if . == "" then null else . end;
       def words: split(" ") | map(select(. != ""));
       {target: "\($host):\($port)", host: $host, port: $port,
        dns: {status: ($status | nullable), servers: ($servers | words), addresses: ($addresses | words)},
        tcp: {ok: ($error == ""), address: ($address | nullable), error: ($error | nullable)},
-       path: ($path | nullable)}'
+       path: ($path | nullable), listed: (if $listed == "" then null else $listed == "true" end),
+       fix: ($fix | nullable)}'
   else
     info "$HOST:$PORT"
     case "$HOST_STATUS" in
@@ -1146,20 +1194,28 @@ cmd_check() {
     NOERROR) printf 'DNS of the VPN: NOERROR, %s\n' "${ADDRESSES[*]:-no IPv4 address}" ;;
     *) printf 'DNS of the VPN: %s\n' "$HOST_STATUS" ;;
     esac
-    if [[ -n "$connected" ]]; then
+    if [[ -z "$TCP_ERROR" ]]; then
       printf 'TCP through the VPN: connected to %s\n' "$address"
     elif [[ -n "$address" ]]; then
       printf 'TCP through the VPN: %s: %s\n' "$address" "$TCP_ERROR"
     fi
     case "$path" in
-    vpn) printf 'Route now: through the VPN\n' ;;
-    direct)
-      printf 'Route now: direct, not through the VPN\n'
-      printf 'Add it to the list: fortivpn routes add --profile %s %s\n' "$(profile_of "$unit")" "$HOST"
+    vpn)
+      printf 'Route now: through the VPN\n'
+      [[ "$LISTED" != false ]] ||
+        printf 'The list does not cover the name: applications do not ask the DNS of the VPN for it\n'
+      ;;
+    direct) printf 'Route now: direct, not through the VPN\n' ;;
+    esac
+    case "$fix" in
+    add) printf 'Add it to the list: fortivpn routes add --profile %s %s\n' "$(profile_of "$unit")" "$HOST" ;;
+    apply)
+      printf 'It is in the list already, apply the list again: fortivpn routes apply --profile %s\n' \
+        "$(profile_of "$unit")"
       ;;
     esac
   fi
-  [[ -n "$connected" ]] || exit 1
+  [[ -z "$TCP_ERROR" ]] || exit 1
 }
 
 usage() {
@@ -1180,14 +1236,14 @@ Commands:
   log [profile]       Show the journal of the profile, or of the current or last tunnel
   check <name, IPv4 address, host:port or URL> [--json]
                       Ask the DNS servers of the VPN for the name and connect to it through the
-                      VPN, whatever the list says; also show whether its route is through the
-                      VPN now. The port is 443 unless given; of a URL only the host and the
+                      VPN, whatever the list says; also show whether applications use the VPN
+                      for it now. The port is 443 unless given; of a URL only the host and the
                       port are used
   routes list [--json]
                       Show the split tunnel list of a profile
   routes add <name, IPv4 address, subnet or URL>
                       Add a destination: a name also covers its subdomains in DNS, but not
-                      their addresses; of a URL only the host is taken
+                      their addresses; of a URL or host:port only the host is taken
   routes remove <value>
                       Remove a destination
   routes apply        Apply the profile file after you edited it

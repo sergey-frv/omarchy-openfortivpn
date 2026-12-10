@@ -36,7 +36,7 @@
   "routes.back": "Back to the profiles",
   "routes.split": "Split tunnel",
   "routes.splitOn": "Only the destinations on the list go through the VPN",
-  "routes.splitOff": "All traffic goes through the VPN, the list is not used",
+  "routes.splitOff": "The list is not used, usually all traffic goes through the VPN",
   "routes.changing": "applying the change",
   "routes.reconnect": "Reconnect the VPN for the change to take effect.",
   "routes.notApplied": "The saved settings are not applied to the tunnel yet.",
@@ -60,5 +60,9 @@
   "check.tcpNoAddress": "no address to connect to",
   "check.route": "Route",
   "check.routeVpn": "through the VPN",
-  "check.routeDirect": "direct, not through the VPN"
+  "check.routeDirect": "direct, not through the VPN",
+  "check.routeNoName": "through the VPN, but applications ask another DNS for the name: the list does not cover it",
+  "check.routeNotApplied": "direct: it is on the list, but the tunnel does not use this address yet",
+  "check.apply": "Apply the list again",
+  "notify.changeFailed": "VPN %1: the split tunnel change failed"
 }

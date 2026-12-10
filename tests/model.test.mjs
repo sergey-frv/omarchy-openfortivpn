@@ -234,6 +234,8 @@ test("notification argv: neutralized, -- before text, never a shell string", () 
   assert.deepEqual(Model.noticeArgv({ kind: "connected", profile: MARKUP }), ["notify-send", "-a", "OpenFortiVPN", "--", G + "VPN connected"])
   assert.deepEqual(Model.noticeArgv(null), [])
   assert.deepEqual(Model.noticeArgv({ kind: "other" }), [])
+  assert.deepEqual(Model.noticeArgv({ kind: "changeFailed", profile: "work", message: "no DNS" }).slice(4),
+    [G + "VPN work: the split tunnel change failed", "no DNS"])
   // A message that looks like an option stays after "--".
   const opt = Model.noticeArgv({ kind: "failed", profile: "a", message: "-u critical" })
   assert.equal(opt[3], "--")
@@ -303,8 +305,11 @@ test("public address: parsed from Cloudflare's trace, validated, refetched after
   assert.equal(Model.parseTrace("fl=1\nh=1.1.1.1\nip=203.0.113.5\nts=1\n"), "203.0.113.5")
   assert.equal(Model.parseTrace("ip=2001:db8::1\n"), "2001:db8::1")
   for (const raw of ["", "ip=\n", "ip=203.0.113.5; rm -rf /\n", "ip=" + MARKUP, "no ip here", null]) assert.equal(Model.parseTrace(raw), "", String(raw))
-  // Bound to the tunnel: with a split tunnel the default route shows the address of the provider.
-  assert.deepEqual(Model.publicIpArgv(), ["curl", "-fsS", "--interface", "if!ppp0", "--max-time", "5", "--", "https://www.cloudflare.com/cdn-cgi/trace"])
+  // The list of a split tunnel leads past it: only then the lookup is bound to the tunnel.
+  for (const mode of ["full", "", undefined]) {
+    assert.deepEqual(Model.publicIpArgv(mode), ["curl", "-fsS", "--max-time", "5", "--", "https://www.cloudflare.com/cdn-cgi/trace"])
+  }
+  assert.deepEqual(Model.publicIpArgv("split"), ["curl", "-fsS", "--interface", "if!ppp0", "--max-time", "5", "--", "https://www.cloudflare.com/cdn-cgi/trace"])
   assert.deepEqual(Model.copyArgv("2001:db8::1"), ["wl-copy", "--", "2001:db8::1"])
   assert.equal(Model.publicIpStale(0, 1000), true)
   assert.equal(Model.publicIpStale(1000, 30000), false)
@@ -384,9 +389,16 @@ function routesJson(change = r => r) {
 }
 
 test("parseRoutes accepts the CLI contract", () => {
-  assert.deepEqual(Model.parseRoutes(routesJson()), { ok: true, ...JSON.parse(routesJson()) })
+  assert.deepEqual(Model.parseRoutes(routesJson()), {
+    ok: true, split: true, pending: "",
+    routes: [
+      { value: "corp.example.com", addresses: ["192.0.2.10", "192.0.2.11"] },
+      { value: "10.0.0.0/16", addresses: [] },
+      { value: "192.0.2.20", addresses: [] }
+    ]
+  })
   assert.deepEqual(Model.parseRoutes(routesJson(r => { r.split = false; r.pending = "reconnect"; r.routes = [] }) + "\n"),
-    { ok: true, profile: "work", split: false, pending: "reconnect", routes: [] })
+    { ok: true, split: false, pending: "reconnect", routes: [] })
   assert.equal(Model.parseRoutes(routesJson(r => { r.pending = "apply" })).pending, "apply")
   // Only the fields of the contract get through.
   const extra = Model.parseRoutes(routesJson(r => { r.more = MARKUP; r.routes = [{ ...r.routes[1], more: MARKUP }] }))
@@ -395,7 +407,6 @@ test("parseRoutes accepts the CLI contract", () => {
 
 test("parseRoutes rejects the whole list when any part of it is not the contract", () => {
   const bad = [undefined, "", "  ", "{", "[]", "null", "42", "Error: no such profile"]
-  for (const profile of [null, "", "-x", MARKUP, 5]) bad.push(routesJson(r => { r.profile = profile }))
   for (const split of [null, "true", 1]) bad.push(routesJson(r => { r.split = split }))
   for (const pending of [null, undefined, "later", MARKUP]) bad.push(routesJson(r => { r.pending = pending }))
   for (const routes of [null, {}, "x", [null], [[]], ["corp.example.com"]]) bad.push(routesJson(r => { r.routes = routes }))
@@ -404,8 +415,6 @@ test("parseRoutes rejects the whole list when any part of it is not the contract
     "a".repeat(64) + ".example.com", "a.".repeat(130) + "com"]) {
     bad.push(routesJson(r => { r.routes[0].value = value }))
   }
-  // The kind is the one of the value.
-  bad.push(routesJson(r => { r.routes[0].kind = "address" }), routesJson(r => { r.routes[1].kind = "address" }))
   for (const addresses of [null, "192.0.2.10", [MARKUP], ["192.0.2.10", 5], ["::1"]]) {
     bad.push(routesJson(r => { r.routes[0].addresses = addresses }))
   }
@@ -435,17 +444,17 @@ function checkJson(change = c => c) {
     target: "git.example.com:443", host: "git.example.com", port: 443,
     dns: { status: "NOERROR", servers: ["192.0.2.53", "192.0.2.54"], addresses: ["192.0.2.10"] },
     tcp: { ok: true, address: "192.0.2.10", error: null },
-    path: "direct"
+    path: "direct", listed: true, fix: "apply"
   }
   return JSON.stringify(change(check) ?? check)
 }
 
 test("parseCheck accepts the CLI contract, null becomes an empty text", () => {
   assert.deepEqual(Model.parseCheck(checkJson()), {
-    ok: true, host: "git.example.com", port: 443,
-    dns: { status: "NOERROR", servers: ["192.0.2.53", "192.0.2.54"], addresses: ["192.0.2.10"] },
+    ok: true, port: 443,
+    dns: { status: "NOERROR", addresses: ["192.0.2.10"] },
     tcp: { ok: true, address: "192.0.2.10", error: "" },
-    path: "direct"
+    path: "direct", listed: true, fix: "apply"
   })
   // NXDOMAIN: nothing to connect to
   const unknown = Model.parseCheck(checkJson(c => {
@@ -461,27 +470,32 @@ test("parseCheck accepts the CLI contract, null becomes an empty text", () => {
     c.dns = { status: null, servers: [], addresses: [] }
     c.tcp = { ok: false, address: "192.0.2.10", error: "Connection refused" }
     c.path = "vpn"
+    c.listed = null
+    c.fix = null
   }))
   assert.equal(address.ok, true)
   assert.equal(address.dns.status, "")
   assert.equal(address.path, "vpn")
+  assert.equal(address.listed, null)
+  assert.equal(address.fix, "")
 })
 
 test("parseCheck rejects what is not the contract and bounds the reason of a failure", () => {
   const bad = [undefined, "", "{", "[]", "null", "42", "Error: VPN is not connected",
     checkJson(c => { c.more = "x".repeat(70000) })]
-  for (const host of [null, "", MARKUP, "10.0.0.0/16", "--help", "a b"]) bad.push(checkJson(c => { c.host = host }))
   for (const port of [null, "443", 0, 65536, 1.5, -1]) bad.push(checkJson(c => { c.port = port }))
   for (const dns of [null, [], "x"]) bad.push(checkJson(c => { c.dns = dns }))
   for (const status of [MARKUP, "", 5, "x".repeat(40)]) bad.push(checkJson(c => { c.dns.status = status }))
   for (const list of [null, "192.0.2.53", [MARKUP], [5]]) {
-    bad.push(checkJson(c => { c.dns.servers = list }), checkJson(c => { c.dns.addresses = list }))
+    bad.push(checkJson(c => { c.dns.addresses = list }))
   }
   for (const tcp of [null, [], { ok: "true", address: null, error: null }, { ok: true, address: null, error: null },
     { ok: false, address: MARKUP, error: "x" }]) {
     bad.push(checkJson(c => { c.tcp = tcp }))
   }
   for (const path of ["", "both", MARKUP, 1]) bad.push(checkJson(c => { c.path = path }))
+  for (const listed of [undefined, "", "true", 1]) bad.push(checkJson(c => { c.listed = listed }))
+  for (const fix of [undefined, "", "remove", MARKUP]) bad.push(checkJson(c => { c.fix = fix }))
   for (const raw of bad) assert.equal(Model.parseCheck(raw).ok, false, String(raw).slice(0, 300))
 
   const long = Model.parseCheck(checkJson(c => { c.tcp = { ok: false, address: "192.0.2.10", error: "a\nb\u001b[31m" + "x".repeat(1000) } }))
@@ -581,8 +595,8 @@ test("cliError finds the reason in stderr, cliWarnings the warnings", () => {
   assert.equal(Model.cliWarnings("Warning: x\n".repeat(5000)).length, 20)
 })
 
-function checkRows(dns, tcp, path) {
-  return Model.checkRows({ ok: true, host: "git.example.com", port: 443, dns, tcp, path, warnings: [] })
+function checkRows(dns, tcp, path, listed = null, fix = "") {
+  return Model.checkRows({ ok: true, port: 443, dns, tcp, path, listed, fix, warnings: [] })
 }
 
 test("checkRows: DNS, TCP and the route, each in words", () => {
@@ -595,8 +609,17 @@ test("checkRows: DNS, TCP and the route, each in words", () => {
   assert.deepEqual(checkRows(dns, { ok: false, address: "192.0.2.11", error: "Connection refused" }, "direct"), [
     { label: "DNS", text: "192.0.2.10, 192.0.2.11", tone: "normal" },
     { label: "TCP", text: "no connection to 192.0.2.11:443: Connection refused", tone: "error" },
-    { label: "Route", text: "direct, not through the VPN", tone: "warning" }
+    { label: "Route", text: "direct, not through the VPN", tone: "normal" }
   ])
+  const route = (...args) => checkRows(dns, { ok: true, address: "192.0.2.10", error: "" }, ...args)[2]
+  assert.deepEqual(route("vpn", true), { label: "Route", text: "through the VPN", tone: "normal" })
+  // The connection of the check works, that of an application does not
+  assert.deepEqual(route("vpn", false, "add"), {
+    label: "Route", text: "through the VPN, but applications ask another DNS for the name: the list does not cover it", tone: "error"
+  })
+  assert.deepEqual(route("direct", true, "apply"),
+    { label: "Route", text: "direct: it is on the list, but the tunnel does not use this address yet", tone: "normal" })
+  assert.equal(route("direct", false, "add").text, "direct, not through the VPN")
 })
 
 test("checkRows: an address has no DNS row, a name without an address no route", () => {
@@ -616,6 +639,81 @@ test("checkRows: an address has no DNS row, a name without an address no route",
 test("checkRows: text of the CLI cannot act as a placeholder or a replacement pattern", () => {
   const rows = checkRows({ status: "", servers: [], addresses: [] }, { ok: false, address: "192.0.2.10", error: "%1 $& %2" }, "")
   assert.equal(rows[0].text, "no connection to 192.0.2.10:443: %1 $& %2")
+})
+
+// What a command of the CLI ended with
+function run(change = {}) {
+  return { exitCode: 0, timedOut: false, dropped: false, output: "", errors: "", ...change }
+}
+
+test("sameTunnel: only an up tunnel of the same profile goes on", () => {
+  const up = { state: "up", profile: "work" }
+  assert.equal(Model.sameTunnel(up, { ...up }), true)
+  assert.equal(Model.sameTunnel(null, up), false)
+  assert.equal(Model.sameTunnel(up, { state: "up", profile: "lab" }), false)
+  assert.equal(Model.sameTunnel(up, { state: "connecting", profile: "work" }), false)
+  assert.equal(Model.sameTunnel({ state: "connecting", profile: "work" }, up), false)
+  assert.equal(Model.sameTunnel({ state: "down", profile: "" }, { state: "down", profile: "" }), false)
+})
+
+test("tunnelMode: that of the last status, for an up tunnel", () => {
+  const mode = line => Model.tunnelMode(track({ s: line }).tracker)
+  assert.equal(mode({ state: "up", profile: "work", mode: "split" }), "split")
+  assert.equal(mode({ state: "up", profile: "work", mode: "full" }), "full")
+  assert.equal(mode({ state: "connecting", profile: "work", mode: "split" }), "")
+  assert.equal(Model.tunnelMode(Model.initialTracker()), "")
+})
+
+test("routesOutcome: the list, or the last good one with the reason", () => {
+  const good = Model.routesOutcome(run({ output: routesJson(), errors: "Warning: a:1: x\n" }), null)
+  assert.equal(good.error, "")
+  assert.equal(good.routes.routes.length, 3)
+  assert.deepEqual(good.routes.warnings, ["a:1: x"])
+  // A new object would rebuild the rows on the screen.
+  assert.equal(Model.routesOutcome(run({ output: routesJson(), errors: "Warning: a:1: x\n" }), good.routes).routes, good.routes)
+  assert.notEqual(Model.routesOutcome(run({ output: routesJson() }), good.routes).routes, good.routes)
+
+  assert.deepEqual(Model.routesOutcome(run({ exitCode: 1, output: routesJson(), errors: "Error: no\n" }), good.routes),
+    { routes: good.routes, error: "no", log: "" })
+  assert.equal(Model.routesOutcome(run({ exitCode: 15, timedOut: true }), null).error, "fortivpn did not answer in time")
+  const unreadable = Model.routesOutcome(run({ output: "{" }), good.routes)
+  assert.equal(unreadable.routes, good.routes)
+  assert.equal(unreadable.error, "fortivpn printed an answer the panel cannot read")
+  assert.equal(unreadable.log, "list is not JSON")
+
+  // The answer is about another profile or a list that has changed since: it has to be read again.
+  assert.equal(Model.routesOutcome(run({ dropped: true, output: routesJson() }), good.routes), null)
+})
+
+test("checkOutcome: any output is a result, also one without a connection", () => {
+  const good = Model.checkOutcome(run({ exitCode: 1, output: checkJson(), errors: "Warning: IPv6\n" }))
+  assert.equal(good.error, "")
+  assert.equal(good.result.path, "direct")
+  assert.deepEqual(good.result.warnings, ["IPv6"])
+  assert.deepEqual(Model.checkOutcome(run({ exitCode: 1, output: "\n", errors: "Error: VPN is not connected\n" })),
+    { result: null, error: "VPN is not connected", log: "" })
+  assert.equal(Model.checkOutcome(run({ exitCode: 15, timedOut: true })).error, "fortivpn did not answer in time")
+  const unreadable = Model.checkOutcome(run({ output: "{}" }))
+  assert.equal(unreadable.result, null)
+  assert.equal(unreadable.error, "fortivpn printed an answer the panel cannot read")
+  assert.notEqual(unreadable.log, "")
+  assert.equal(Model.checkOutcome(run({ dropped: true, output: checkJson() })), null)
+})
+
+test("changeOutcome: a failure is told once, on the screen or in a notification", () => {
+  const refused = run({ exitCode: 1, errors: "Error: no DNS\n" })
+  assert.deepEqual(Model.changeOutcome(run({ output: "Added\n", errors: "Warning: no address\n" }), "work", false),
+    { error: "", warnings: ["no address"], notice: null })
+  assert.deepEqual(Model.changeOutcome(refused, "work", true), { error: "no DNS", warnings: [], notice: null })
+  assert.deepEqual(Model.changeOutcome(refused, "work", false),
+    { error: "no DNS", warnings: [], notice: { kind: "changeFailed", profile: "work", message: "no DNS" } })
+  assert.match(Model.changeOutcome(run({ exitCode: 15, timedOut: true }), "work", true).error, /more than two minutes/)
+})
+
+test("routesWarnings: those of the list and of the last change, each once", () => {
+  assert.deepEqual(Model.routesWarnings(null, []), [])
+  assert.deepEqual(Model.routesWarnings({ warnings: ["a"] }, ["b", "a"]), ["b", "a"])
+  assert.deepEqual(Model.routesWarnings({ warnings: ["a"] }, []), ["a"])
 })
 
 function source(name) {

@@ -98,16 +98,16 @@ version.
   `r` refreshes, `o` opens the login link, `Shift+L` opens the log, `c` copies the tunnel's address, and `Esc` closes
   the panel.
 - **Public IP**: the widget asks Cloudflare's `https://www.cloudflare.com/cdn-cgi/trace` once when the tunnel
-  comes up or switches profile, and again when the panel opens if the last answer is older than a minute. The request
-  always goes through the VPN. With the split tunnel on, the row is therefore called `Public IP through the VPN`:
+  comes up or switches profile, and again when the panel opens if the last answer is older than a minute. With the
+  split tunnel on, the request still goes through the VPN, and the row is called `Public IP through the VPN`:
   websites outside your list see your usual address. The lookup goes by name, like an ordinary site: a network may
   send traffic to the `1.1.1.1` resolver out of another exit, which would show an address other websites do not see.
   That request shows the address to Cloudflare. To switch the lookup off, set `publicIpLookup` to `false` in the
   widget's settings (`omarchy bar set sergey-frv.openfortivpn publicIpLookup false`); the row disappears and no
   request is made.
-- **Notifications**: the widget notifies when the tunnel comes up, when a connection fails, and when the tunnel
-  drops without a disconnect from you. The notification about the tunnel coming up can be switched off in the
-  widget's settings (`notifyOnConnect`).
+- **Notifications**: the widget notifies when the tunnel comes up, when a connection fails, when the tunnel
+  drops without a disconnect from you, and when a change of the split tunnel fails after you closed the panel. The
+  notification about the tunnel coming up can be switched off in the widget's settings (`notifyOnConnect`).
 - **CLI**:
 
   ```bash
@@ -227,7 +227,7 @@ A name and a subnet do different things:
 
 - **A name**, such as `corp.example.com`, sends DNS lookups for that name and all its subdomains to the DNS servers of
   the VPN. It also sends traffic through the VPN, but only to the addresses of exactly that name. New addresses are
-  picked up every 5 minutes while the tunnel is up.
+  picked up within a minute while the tunnel is up.
 - **A subnet**, such as `10.0.0.0/16`, or a single address, such as `192.0.2.10`, sends traffic to these addresses
   through the VPN. It does not affect DNS.
 
@@ -235,8 +235,8 @@ With only `corp.example.com` in the list, `wiki.corp.example.com` gets its addre
 still goes out directly. To send it through the VPN, add the subnet its address is in, or add `wiki.corp.example.com`
 itself. A list therefore usually holds the company's domain and the subnets of its network.
 
-A name needs at least two parts and takes no `*`, since subdomains are covered anyway. Of a URL, `routes add` takes only
-the host. Subnets run from `/8` to `/32`.
+A name needs at least two parts and takes no `*`, since subdomains are covered anyway. Of a URL or `host:port`,
+`routes add` takes only the host. Subnets run from `/8` to `/32`.
 
 ### Find out what is missing
 
@@ -255,19 +255,40 @@ Add it to the list: fortivpn routes add --profile work git.example.com
 list. `Route now` tells which way your applications go at the moment. Here the server answers through the VPN, but
 applications go past it, so the name belongs in the list.
 
-`Route now` looks only at the address. A name outside the list can have an address inside a listed subnet; then the
-route is `through the VPN`, but applications still look the name up in your usual DNS and may not find it. Add the name
-in that case too.
+A name outside the list can have an address inside a listed subnet. Then the route is `through the VPN`, but
+applications still look the name up in your usual DNS and may not find it. `check` says that the list does not cover the
+name, and suggests to add it in that case too.
+
+When the name is in the list already, but has just got a new address, `check` suggests `fortivpn routes apply` instead:
+it looks the addresses up at once.
 
 `check` takes a name, an IPv4 address, `host:port` or a URL. The port is 443 unless you give one, or 80 for `http://`.
 It needs a connected tunnel, works in the full tunnel too, and changes nothing. The exit code is 0 when the connection
-succeeds and 1 otherwise; `--json` prints the result for scripts.
+succeeds and 1 otherwise.
+
+For scripts, `--json` prints `{"target", "host", "port", "dns": {"status", "servers", "addresses"},
+"tcp": {"ok", "address", "error"}, "path", "listed", "fix"}`:
+
+- `dns.status` is `TIMEOUT` when no server answers, and `null` for an IPv4 address.
+- `path` is `vpn`, `direct`, or `null` when there is no address.
+- `listed` is `false` when the split tunnel is on and its list does not cover the name, and `null` for an IPv4 address
+  or without the split tunnel.
+- `fix` is what makes applications use the VPN: `add` the name to the list, `apply` the list again, or `null`.
+
+With exit code 1 and an empty output there is no result, and stderr holds the reason.
+
+`fortivpn log` shows only the connection. Messages about changes of the list and about the regular refresh of the
+addresses are in the journal of other units:
+
+```bash
+journalctl -b -u 'openfortivpn-split@*' -u 'openfortivpn-split-refresh@*'
+```
 
 ### Commands
 
 ```bash
 fortivpn routes list [--json]      # the list, with the addresses in use for each name
-fortivpn routes add <address>      # a name, an IPv4 address, a subnet or a URL
+fortivpn routes add <address>      # a name, an IPv4 address, a subnet, host:port or a URL
 fortivpn routes remove <value>     # a value as `routes list` shows it
 fortivpn routes apply              # apply the profile file after you edited it by hand
 fortivpn split on|off
@@ -279,12 +300,19 @@ another one with `--profile <profile>`.
 A change is applied as a whole or not at all. When the tunnel cannot take it, the command prints the reason and leaves
 the profile file and the routes as they were. This happens, for example, when another program, such as Docker, already
 has a route for the same subnet, or when a subnet covers the VPN gateway or your router.
+When only a name has no address, or another program has a route for its address, the change is made and the command
+prints a warning.
+
+`routes list --json` prints `{"profile", "split", "pending", "routes": [{"value", "kind", "addresses"}]}`. `pending` is
+`""` when the tunnel follows the file, `"apply"` when the file still has to be applied, or `"reconnect"`. `kind` is
+`name`, `address` or `subnet`.
 
 ### In the panel
 
 The signpost button in a profile's row opens the profile's split tunnel. There you can switch it on and off, remove
-destinations, check an address and add it with **Add to \<profile\>**. The panel says when the VPN has to be
-reconnected, and shows **Apply** when the profile file was edited but not applied.
+destinations, check an address and add it with **Add to \<profile\>**. When a check finds that the list has the name,
+but the tunnel does not use its address yet, the button becomes **Apply the list again**. The panel says when the VPN
+has to be reconnected, and shows **Apply** when the profile file was edited but not applied.
 
 The address field works only while this profile is connected. Otherwise, add destinations with `fortivpn routes add`.
 
@@ -298,6 +326,10 @@ check.
   IPv6 address, an application may use it and go past the VPN; `fortivpn check` warns about such names.
 - **Applications with their own DNS.** A browser with DNS over HTTPS does not ask the DNS servers of the VPN, so it may
   not find internal names. Turn DNS over HTTPS off in the browser. Listed subnets and addresses work regardless.
+- **Overlapping networks.** The list is checked against the routes of the machine only when it is applied. If the local
+  network or Docker uses the same subnet as an entry, or an entry covers the VPN gateway or your router, the VPN does
+  not connect, and `fortivpn status` shows the reason. Remove the entry with `fortivpn routes remove`, or turn the split
+  tunnel off, and connect again.
 - **Open connections.** When a change moves an address into or out of the VPN, connections already open to it break.
   Open them again.
 - **Without the VPN.** When the tunnel is down, listed destinations are not blocked: traffic to them goes out directly.
@@ -316,8 +348,13 @@ The script disconnects the tunnel. It removes the generated profile configs, eve
 `/usr/local/lib`, `/etc/systemd/system` and `/etc/polkit-1/rules.d`, the file `/etc/openfortivpn/split-source`, the
 `fortivpn` link, the `openfortivpn` package and the plugin.
 
-Two things stay: the profile file `~/.config/openfortivpn-profiles.conf`, and the package `bind`, because other programs
-may use its `dig`. If you do not need it, remove it with `omarchy pkg drop bind`.
+These stay:
+
+- the profile file `~/.config/openfortivpn-profiles.conf`;
+- `~/.local/state/fortivpn`, with the name of the last profile and a lock file;
+- configs in `/etc/openfortivpn` that you wrote yourself;
+- the package `bind`, because other programs may use its `dig`. If you do not need it, remove it with
+  `omarchy pkg drop bind`.
 
 `omarchy plugin remove sergey-frv.openfortivpn` removes only the widget and leaves the system part in place.
 
