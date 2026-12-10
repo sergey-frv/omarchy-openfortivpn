@@ -73,7 +73,8 @@ RUN=""
 SPLIT=""                # true or false
 LIST=()                 # the route lines
 NAMES=()                # the names in LIST, each once
-declare -A ADDRESSES=() # name -> its addresses, separated by spaces
+declare -A ADDRESSES=() # name -> its addresses, separated by spaces, the latest ones last
+declare -A OLD=()       # name -> how many of them, the first ones, are not in the latest answer of DNS
 GATEWAY=""              # address of the VPN gateway
 
 # The routing table, see read_routes
@@ -278,10 +279,7 @@ read_link() {
 
 # snapshot: prints what the script can change: its own routes and the DNS settings of the tunnel
 snapshot() {
-  local routes
-  routes="$(ip -4 route show)" || return 1
-  grep -F " proto $PROTO" <<<"$routes" || true
-  resolvectl domain "$TUNNEL" && resolvectl default-route "$TUNNEL"
+  ip -4 route show proto "$PROTO" && resolvectl domain "$TUNNEL" && resolvectl default-route "$TUNNEL"
 }
 
 # ────────────────────────────────────────────────────────────────────────────────
@@ -311,7 +309,8 @@ run() {
   output="$("${words[@]}" 2>&1 9>&-)" || fail "'$1' failed: $output"
 }
 
-# rollback: undoes the steps of the log. An entry leaves the log after it ran: on_signal may start over in the middle
+# rollback: undoes the steps of the log. on_signal calls it too and does not leave it to on_exit: a signal may come when
+# on_exit has begun but does not ignore signals yet, and bash does not run the EXIT trap twice
 rollback() {
   local -a words
   ((${#UNDO[@]})) || return 0
@@ -348,18 +347,29 @@ on_signal() {
 # ────────────────────────────────────────────────────────────────────────────────
 
 # query_name <name> <deadline in SECONDS>: prints the IPv4 addresses the first DNS server with an answer gives.
-# The output of dig also holds aliases and messages
+# When no server replies, a packet may be lost: they are asked again until the deadline, unless the name has addresses
+# from before. An answer without an address is final. The output of dig also holds aliases and messages
 query_name() {
-  local server left answer
-  for server in "${DNS_SERVERS[@]}"; do
-    left=$(($2 - SECONDS))
-    ((left > 0)) || return 0
-    answer="$(timeout "$left" dig -r "@$server" +short +time=2 +tries=1 -q "$1" -t A 2>/dev/null |
-      grep -m "$MAX_ADDRESSES" -Ex '[0-9]{1,3}(\.[0-9]{1,3}){3}')" || true
-    if [[ -n "$answer" ]]; then
-      printf '%s\n' "$answer"
-      return 0
-    fi
+  local server left answer status silent=1
+  while [[ -n "$silent" ]]; do
+    for server in "${DNS_SERVERS[@]}"; do
+      left=$(($2 - SECONDS)) status=0
+      ((left > 0)) || return 0
+      answer="$(
+        timeout "$left" dig -r "@$server" +short +time=2 +tries=1 -q "$1" -t A 2>/dev/null |
+          grep -m "$MAX_ADDRESSES" -Ex '[0-9]{1,3}(\.[0-9]{1,3}){3}'
+        exit "${PIPESTATUS[0]}"
+      )" || status=$?
+      if [[ -n "$answer" ]]; then
+        printf '%s\n' "$answer"
+        return 0
+      fi
+      # 9: no reply
+      ((status == 9)) || silent=""
+    done
+    [[ -z "${ADDRESSES[$1]:-}" ]] || return 0
+    # A server that refuses the packets fails at once
+    [[ -z "$silent" ]] || sleep 0.5
   done
 }
 
@@ -403,8 +413,29 @@ update_addresses() {
   done
   merged+=("${fresh[@]}")
   ((${#merged[@]} <= MAX_ADDRESSES)) || merged=("${merged[@]: -MAX_ADDRESSES}")
+  OLD[$name]=$((${#merged[@]} - ${#fresh[@]}))
   ((${#merged[@]})) || warn "$name has no address: only DNS lookups for it and its subdomains use the VPN"
   ADDRESSES[$name]="${merged[*]}"
+}
+
+# drop_old_addresses: keeps the list within MAX_ROUTES. Drops the oldest address of each name in turn, but none of the
+# latest answer. WANTED holds the routes of everything else
+drop_old_addresses() {
+  local name count="${#WANTED[@]}" dropped=1
+  local -a known
+  for name in "${NAMES[@]}"; do
+    read -ra known <<<"${ADDRESSES[$name]}"
+    count=$((count + ${#known[@]}))
+  done
+  while ((count > MAX_ROUTES)) && [[ -n "$dropped" ]]; do
+    dropped=""
+    for name in "${NAMES[@]}"; do
+      ((count > MAX_ROUTES && ${OLD[$name]} > 0)) || continue
+      read -ra known <<<"${ADDRESSES[$name]}"
+      ADDRESSES[$name]="${known[*]:1}"
+      OLD[$name]=$((${OLD[$name]} - 1)) count=$((count - 1)) dropped=1
+    done
+  done
 }
 
 # is_usable <address>: whether an address from DNS may go through the tunnel
@@ -417,9 +448,8 @@ is_usable() {
 # ────────────────────────────────────────────────────────────────────────────────
 
 # want_route <prefix> <next hop>: adds the route unless it is there. Never `ip route replace`: it would take the place
-# of a route of another program. Returns 1 and sets FOREIGN when the prefix has a route with another next hop
+# of a route of another program. Returns 1 and sets FOREIGN when the route of the prefix has another next hop
 want_route() {
-  local line
   [[ -z "${WANTED[$1]:-}" ]] || return 0
   ((${#WANTED[@]} < MAX_ROUTES)) || fail "the list needs more than $MAX_ROUTES routes"
 
@@ -429,11 +459,9 @@ want_route() {
       run "ip_route change $1 $2"
     fi
   elif [[ -n "${TABLE[$1]:-}" ]]; then
+    # The kernel lists the routes of a prefix by metric: the first one is in use
     FOREIGN="${TABLE[$1]%%$'\n'*}"
-    while IFS= read -r line; do
-      set_hop "$line"
-      [[ "$HOP" != "$2" ]] || break
-    done <<<"${TABLE[$1]}"
+    set_hop "$FOREIGN"
     [[ "$HOP" == "$2" ]] || return 1
   else
     UNDO+=("ip_route del $1 $2")
@@ -478,6 +506,7 @@ route_split() {
     check_route "$value"
     [[ "$ROUTE_KIND" == name ]] || need_route "${value%/32}" "$TUNNEL_HOP"
   done
+  drop_old_addresses
   for name in "${NAMES[@]}"; do
     used=()
     for address in ${ADDRESSES[$name]}; do
@@ -513,7 +542,7 @@ set_link() {
 }
 
 # set_dns: the domains and the default-route setting of the tunnel. ~corp.example.com also covers the subdomains. The
-# cache is flushed only after a change: refresh runs every few minutes
+# cache is flushed only after a change: refresh runs every minute
 set_dns() {
   local default_route=yes
   local -a domains=("~.")
@@ -588,7 +617,7 @@ apply_list() {
 # clean_up <profile>: removes the state of the profile and of every run that is over, then the own routes, unless the
 # tunnel of another profile uses them
 clean_up() {
-  local dir other prefix owner=""
+  local dir other owner=""
   rm -rf -- "${RUN_DIR:?}/$1" 9>&-
   for dir in "$RUN_DIR"/*/; do
     [[ -d "$dir" ]] || continue
@@ -601,15 +630,9 @@ clean_up() {
   done
   [[ -z "$owner" ]] || return 0
 
-  # The halves go before the route to the VPN gateway. A route may also disappear together with ppp0: what counts is
-  # that none is left
-  read_routes
-  for prefix in "${HALVES[@]}" "${!OWN[@]}"; do
-    [[ -n "${OWN[$prefix]:-}" ]] || continue
-    # shellcheck disable=SC2086 # the next hop is several words
-    ip_route del "$prefix" ${OWN[$prefix]} &>/dev/null 9>&- || true
-    OWN[$prefix]=""
-  done
+  # In any order: there is no tunnel any more. A route may also disappear together with ppp0: what counts is that none
+  # is left
+  ip -4 route flush proto "$PROTO" &>/dev/null 9>&- || true
   read_routes
   ((${#OWN[@]} == 0)) || fail "cannot remove the routes ${!OWN[*]}"
 }
@@ -647,13 +670,14 @@ cmd_up() {
 
   need_lock
   [[ "$RUN" == "${INVOCATION_ID:-}" ]] || fail "the state of the profile '$1' belongs to another run"
-  use_profile "$1"
   STATE_DIR="$RUN_DIR/$1"
   # Strict filtering, 1, would drop the answers to a program that is bound to ppp0 and talks to an address whose route
   # is direct: `fortivpn check`
   run "sysctl -qw net.ipv4.conf.$TUNNEL.rp_filter=2"
   find_gateway "$1"
   printf '%s\n' "$GATEWAY" >"$STATE_DIR/gateway"
+  # After gateway: `fortivpn` takes that file for the sign that a change of the list from now on has to be applied
+  use_profile "$1"
   apply_list
 }
 
@@ -683,6 +707,9 @@ cmd_down() {
     return 0
   fi
   take_lock || warn "another change of the routes is still running: cleaning up without waiting for it"
+  # A failed change or refresh is no news once the VPN is down, and users may not reset these units
+  systemctl reset-failed "openfortivpn-split@$1.service" "openfortivpn-split-refresh@$1.service" &>/dev/null 9>&- ||
+    true
   clean_up "$1"
 }
 

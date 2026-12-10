@@ -3,6 +3,8 @@
 # Install as /etc/systemd/system/openfortivpn-split-refresh@.service.
 #
 # The relations to the VPN and the timeout are those of openfortivpn-split@.service.
+# LogLevelMax= keeps "Starting" and "Finished" of every run out of the journal, SyslogLevel= the messages of the script
+# in it.
 [Unit]
 Description=Refresh the split tunnel addresses of %i
 PartOf=openfortivpn@%i.service
@@ -12,3 +14,5 @@ After=openfortivpn@%i.service
 Type=oneshot
 ExecStart=/usr/local/lib/openfortivpn-split refresh %i
 TimeoutStartSec=45s
+SyslogLevel=notice
+LogLevelMax=notice

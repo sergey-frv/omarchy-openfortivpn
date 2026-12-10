@@ -4,6 +4,7 @@
 #
 # PartOf= and After=: stopping the VPN stops this unit first, so the change is undone before the tunnel goes down.
 # No Requires= or BindsTo=: they would start the VPN. Without the VPN the script changes nothing and fails.
+# A change the tunnel refuses leaves the unit failed until the next successful one or until the VPN is down.
 # StartLimitIntervalSec=0: several changes in a row are fine, the default allows five starts in 10 s.
 [Unit]
 Description=Apply the split tunnel list of %i

@@ -1727,14 +1727,16 @@ PartOf=openfortivpn@%i.service
 After=openfortivpn@%i.service'
   assert_settings openfortivpn-split-refresh@.service Service 'Type=oneshot
 ExecStart=/usr/local/lib/openfortivpn-split refresh %i
-TimeoutStartSec=45s'
+TimeoutStartSec=45s
+SyslogLevel=notice
+LogLevelMax=notice'
 
   assert_settings openfortivpn-split-refresh@.timer Unit 'Description=Refresh the split tunnel addresses of %i regularly
 BindsTo=openfortivpn@%i.service
 After=openfortivpn@%i.service'
-  assert_settings openfortivpn-split-refresh@.timer Timer 'OnActiveSec=5min
-OnUnitActiveSec=5min
-AccuracySec=10s'
+  assert_settings openfortivpn-split-refresh@.timer Timer 'OnActiveSec=45s
+OnUnitActiveSec=45s
+AccuracySec=5s'
 
   # The VPN starts the timer, nothing else does: no [Install]. %I would turn "-" of a profile name into "/"
   for unit in saml.conf openfortivpn-split@.service openfortivpn-split-refresh@.service \
@@ -1747,6 +1749,49 @@ AccuracySec=10s'
   # shellcheck disable=SC2016 # the text of the wrapper
   assert_contains "the wrapper runs the script of the units" \
     '${OPENFORTIVPN_SPLIT:-/usr/local/lib/openfortivpn-split}' "$(<"$WRAPPER")"
+}
+
+# What systemd itself says about the units, as copies whose programs exist
+test_units_verify() {
+  local dir="$TMP/units" unit
+  if ! command -v systemd-analyze >/dev/null; then
+    printf 'SKIP  systemd-analyze is missing: the units are not verified\n'
+    return
+  fi
+  mkdir -p "$dir/openfortivpn@.service.d"
+  printf '[Service]\nType=notify\nExecStart=/usr/bin/true\n' >"$dir/openfortivpn@.service"
+  cp "$ROOT"/system/*.{service,timer} "$dir"
+  cp "$SAML_CONF" "$dir/openfortivpn@.service.d"
+  sed -i 's#=/usr/local/lib/openfortivpn-[a-z]*#=/usr/bin/true#' "$dir"/*.{service,timer} "$dir"/*.d/*.conf
+  for unit in openfortivpn@work-old.service openfortivpn-split@work-old.service \
+    openfortivpn-split-refresh@work-old.{service,timer}; do
+    assert_eq "systemd-analyze verify $unit" "0 " \
+      "$(out="$(systemd-analyze verify --man=no "$dir/$unit" 2>&1)"; echo "$? $out")"
+  done
+}
+
+# seconds <file> <setting>: its number, of several the largest
+seconds() { sed -nE "s/^ *$2[=:] *([0-9]+).*/\\1/p" "$ROOT/$1" | sort -n | tail -n 1; }
+
+# Time limits in one file that rely on those in another
+test_time_limits() {
+  local split=system/openfortivpn-split unit stop lock change profiles panel refresh
+  lock="$(seconds $split LOCK_TIMEOUT)"
+  change=$((lock + $(seconds $split SOURCE_TIMEOUT) + $(seconds $split DNS_TIMEOUT)))
+  stop="$(seconds system/saml.conf TimeoutStopSec)"
+  profiles="$(seconds bin/fortivpn PROFILES_LOCK_TIMEOUT)"
+  panel="$(($(seconds Service.qml timeoutMs) / 1000))"
+  for unit in system/openfortivpn-split@.service system/openfortivpn-split-refresh@.service; do
+    unit="$(seconds "$unit" TimeoutStartSec)"
+    assert_eq "the unit waits for the lock, the file and DNS: $unit > $change" 1 "$((unit > change))"
+    assert_eq "a command waits for the change of another one: $profiles > $unit" 1 "$((profiles > unit))"
+    assert_eq "the panel waits for both: $panel > $profiles + $unit" 1 "$((panel > profiles + unit))"
+  done
+  assert_eq "disconnecting waits for the lock: $stop > $lock" 1 "$((stop > lock))"
+  # The timer tells why: pppd gives up after 4 echoes, one every 30 s
+  refresh=$(($(seconds system/openfortivpn-split-refresh@.timer OnUnitActiveSec) +
+    $(seconds system/openfortivpn-split-refresh@.timer AccuracySec)))
+  assert_eq "the refresh comes before half of the time pppd waits: $refresh < 60" 1 "$((refresh < 4 * 30 / 2))"
 }
 
 test_saml_conf_settings() {
@@ -2980,6 +3025,8 @@ test_install_again
 test_interrupted
 test_uninstall
 test_split_units
+test_units_verify
+test_time_limits
 test_saml_conf_settings
 test_scripts_parse
 test_wrapper_mode
