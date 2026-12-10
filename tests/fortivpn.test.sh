@@ -13,55 +13,9 @@ FORTIVPN="$ROOT/bin/fortivpn"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-passed=0
-failed=0
+# shellcheck source=tests/assert.sh
+source "$ROOT/tests/assert.sh"
 CASE_RUNNER=()
-
-# ────────────────────────────────────────────────────────────────────────────────
-#  Assertions
-# ────────────────────────────────────────────────────────────────────────────────
-
-pass() {
-  passed=$((passed + 1))
-  printf 'ok    %s\n' "$1"
-}
-
-fail() {
-  failed=$((failed + 1))
-  printf 'FAIL  %s\n' "$1"
-  shift
-  local line
-  for line in "$@"; do
-    printf '      %s\n' "$line"
-  done
-}
-
-# assert_eq <name> <expected> <actual>
-assert_eq() {
-  if [[ "$2" == "$3" ]]; then
-    pass "$1"
-  else
-    fail "$1" "expected: $(printf '%q' "$2")" "actual:   $(printf '%q' "$3")"
-  fi
-}
-
-# assert_contains <name> <needle> <haystack>
-assert_contains() {
-  if [[ "$3" == *"$2"* ]]; then
-    pass "$1"
-  else
-    fail "$1" "expected to contain: $(printf '%q' "$2")" "actual: $(printf '%q' "$3")"
-  fi
-}
-
-# assert_not_contains <name> <needle> <haystack>
-assert_not_contains() {
-  if [[ "$3" != *"$2"* ]]; then
-    pass "$1"
-  else
-    fail "$1" "expected not to contain: $(printf '%q' "$2")" "actual: $(printf '%q' "$3")"
-  fi
-}
 
 # ────────────────────────────────────────────────────────────────────────────────
 #  Running one case
@@ -1222,7 +1176,8 @@ SYSTEM_COMMANDS=(sudo omarchy omarchy-shell omarchy-plugin-list systemctl pacman
 # Runs the script from a copy of the plugin in a temporary HOME, with an environment of only HOME, the XDG
 # directories in it, a PATH that starts with the stubs and LC_ALL=[locale] when one is given. [profile file] is
 # the text of ~/.config/openfortivpn-profiles.conf; without it there is none. Refuses to run when any system
-# command resolves to anything but its stub. Sets OUT, STATUS, LOG (the stub calls), PLUGIN (the plugin copy)
+# command resolves to anything but its stub. Sets OUT, STATUS, LOG (the stub calls), PLUGIN (the plugin copy) and
+# INSTALLED, a directory with a copy of every file the script handed to `sudo install`
 script_case() {
   local dir home stubs cmd resolved
   dir="$(mktemp -d "$TMP/script.XXXXXX")"
@@ -1236,9 +1191,14 @@ script_case() {
   for cmd in "${SYSTEM_COMMANDS[@]}"; do
     printf '#!/bin/bash\nprintf "%%s %%s\\n" "%s" "$*" >>"$STUB_LOG"\n' "$cmd" >"$stubs/$cmd"
     [[ "$cmd" != omarchy-shell ]] || printf 'exit 1\n' >>"$stubs/$cmd"
+    # shellcheck disable=SC2016 # expanded by the stub
+    [[ "$cmd" != sudo ]] ||
+      echo 'if [[ "$1" == install ]]; then cp "${@: -2:1}" "$STUB_LOG.d/$(basename "${@: -1}")"; fi' >>"$stubs/$cmd"
     chmod +x "$stubs/$cmd"
   done
   : >"$dir/log"
+  INSTALLED="$dir/log.d"
+  mkdir "$INSTALLED"
 
   local -a environment=(HOME="$home" XDG_CONFIG_HOME="$home/.config" XDG_STATE_HOME="$home/.local/state"
     PATH="$stubs:/usr/bin" STUB_LOG="$dir/log")
@@ -1307,6 +1267,34 @@ test_install_non_ascii_profile() {
   assert_contains "install.sh in $UTF8_LOCALE with an ASCII profile: writes it" "/etc/openfortivpn/work-2_x.conf" "$LOG"
 }
 
+# Profile names that no real /etc/openfortivpn/<name>.conf has: install.sh compares with the installed files
+test_install_profiles() {
+  local file conf message
+  file=$'# comment\ntest-full | vpn.example.com:10443/staff | --extra\n\ntest-split | 192.0.2.1 |\nsplit = true\nroute = corp.example.com\nroute = 10.0.0.0/16'
+  script_case install.sh "" "$file" || return
+  assert_eq "install.sh with split and route lines: exits 0" 0 "$STATUS"
+  conf="$(tail -n +3 "$INSTALLED/test-full.conf" 2>&1)"
+  assert_eq "install.sh writes host, port and realm of a profile" \
+    $'host = vpn.example.com\nport = 10443\nrealm = staff' "$conf"
+  conf="$(tail -n +3 "$INSTALLED/test-split.conf" 2>&1)"
+  assert_eq "install.sh writes no split and route into the config of openfortivpn" "host = 192.0.2.1" "$conf"
+  assert_contains "install.sh names both profiles" "Profiles: test-full test-split." "$OUT"
+  assert_contains "install.sh warns about extra arguments with the file and the line" \
+    "openfortivpn-profiles.conf:2: extra arguments '--extra' are ignored" "$OUT"
+
+  message="openfortivpn-profiles.conf:3: invalid route '10.0.0.1/16': host bits are set"
+  script_case install.sh "" $'test-split | 192.0.2.1 |\nsplit = true\nroute = 10.0.0.1/16' || return
+  assert_eq "install.sh with a bad route: exits 1" 1 "$STATUS"
+  assert_contains "install.sh with a bad route: names the file, the line and the reason" "$message" "$OUT"
+  assert_eq "install.sh with a bad route: installs nothing" "" "$(grep '^sudo' <<<"$LOG")"
+
+  script_case install.sh system/openfortivpn-profiles.sh || return
+  assert_eq "install.sh without the parser in the plugin: exits 1" 1 "$STATUS"
+  assert_contains "install.sh without the parser in the plugin: names it" \
+    "system/openfortivpn-profiles.sh not found" "$OUT"
+  assert_eq "install.sh without the parser in the plugin: changes nothing" "" "$LOG"
+}
+
 test_uninstall_wrapper() {
   local exec_start
   exec_start="$(sed -n 's/^ExecStart=\([^ ]\+\).*/\1/p' "$SAML_CONF" | tail -n 1)"
@@ -1327,7 +1315,7 @@ test_saml_conf_settings() {
 
 test_scripts_parse() {
   local f out
-  for f in install.sh uninstall.sh bin/fortivpn system/openfortivpn-saml; do
+  for f in install.sh uninstall.sh bin/fortivpn system/openfortivpn-saml system/openfortivpn-profiles.sh; do
     out="$(bash -n "$ROOT/$f" 2>&1)"
     assert_eq "bash -n $f" "" "$out"
   done
@@ -1400,6 +1388,7 @@ test_wrapper_profile_names
 test_wrapper_paths_match
 test_install_wrapper
 test_install_non_ascii_profile
+test_install_profiles
 test_uninstall_wrapper
 test_saml_conf_settings
 test_scripts_parse
