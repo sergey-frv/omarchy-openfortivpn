@@ -1,4 +1,4 @@
-// Tests for Model.js and for the polkit rule, which is JavaScript too. Run: node --test tests/model.test.mjs
+// Tests for Model.js, for the texts of the plugin and for the polkit rule, which is JavaScript too. Run: node --test tests/model.test.mjs
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
@@ -579,6 +579,86 @@ test("cliError finds the reason in stderr, cliWarnings the warnings", () => {
   assert.deepEqual(Model.cliWarnings(""), [])
   assert.deepEqual(Model.cliWarnings(null), [])
   assert.equal(Model.cliWarnings("Warning: x\n".repeat(5000)).length, 20)
+})
+
+function checkRows(dns, tcp, path) {
+  return Model.checkRows({ ok: true, host: "git.example.com", port: 443, dns, tcp, path, warnings: [] })
+}
+
+test("checkRows: DNS, TCP and the route, each in words", () => {
+  const dns = { status: "NOERROR", servers: ["198.51.100.1"], addresses: ["192.0.2.10", "192.0.2.11"] }
+  assert.deepEqual(checkRows(dns, { ok: true, address: "192.0.2.10", error: "" }, "vpn"), [
+    { label: "DNS", text: "192.0.2.10, 192.0.2.11", tone: "normal" },
+    { label: "TCP", text: "connected to 192.0.2.10:443", tone: "normal" },
+    { label: "Route", text: "through the VPN", tone: "normal" }
+  ])
+  assert.deepEqual(checkRows(dns, { ok: false, address: "192.0.2.11", error: "Connection refused" }, "direct"), [
+    { label: "DNS", text: "192.0.2.10, 192.0.2.11", tone: "normal" },
+    { label: "TCP", text: "no connection to 192.0.2.11:443: Connection refused", tone: "error" },
+    { label: "Route", text: "direct, not through the VPN", tone: "warning" }
+  ])
+})
+
+test("checkRows: an address has no DNS row, a name without an address no route", () => {
+  const address = checkRows({ status: "", servers: [], addresses: [] }, { ok: true, address: "192.0.2.10", error: "" }, "direct")
+  assert.deepEqual(address.map(row => row.label), ["TCP", "Route"])
+  for (const [status, text] of [["NXDOMAIN", "no such name (NXDOMAIN)"], ["TIMEOUT", "the DNS server of the VPN did not answer"],
+    ["SERVFAIL", "error SERVFAIL"], ["NOERROR", "the name has no IPv4 address"]]) {
+    const rows = checkRows({ status, servers: ["198.51.100.1"], addresses: [] }, { ok: false, address: "", error: "No address to connect to" }, "")
+    assert.deepEqual(rows, [
+      { label: "DNS", text, tone: "error" },
+      { label: "TCP", text: "no address to connect to", tone: "error" }
+    ])
+  }
+  assert.deepEqual(Model.checkRows(null), [])
+})
+
+test("checkRows: text of the CLI cannot act as a placeholder or a replacement pattern", () => {
+  const rows = checkRows({ status: "", servers: [], addresses: [] }, { ok: false, address: "192.0.2.10", error: "%1 $& %2" }, "")
+  assert.equal(rows[0].text, "no connection to 192.0.2.10:443: %1 $& %2")
+})
+
+function source(name) {
+  return readFileSync(new URL("../" + name, import.meta.url), "utf8")
+}
+
+const CATALOGS = { en: JSON.parse(source("i18n/en.json")), ru: JSON.parse(source("i18n/ru.json")) }
+
+test("i18n: both catalogs have the same keys and placeholders, and no empty text", () => {
+  assert.deepEqual(Object.keys(CATALOGS.ru).sort(), Object.keys(CATALOGS.en).sort())
+  for (const [key, text] of Object.entries(CATALOGS.en)) {
+    assert.notEqual(text.trim(), "", key)
+    assert.notEqual(CATALOGS.ru[key].trim(), "", key)
+    const placeholders = value => (value.match(/%\d/g) || []).sort()
+    assert.deepEqual(placeholders(CATALOGS.ru[key]), placeholders(text), key)
+  }
+})
+
+test("i18n: every key in the code is in the catalogs, and every key there is in the code", () => {
+  const code = ["Panel.qml", "Service.qml", "Model.js"].map(source).join("\n")
+  const called = [...code.matchAll(/\b(?:t|tr)\("([^"]+)"/g)].map(match => match[1])
+  assert.ok(called.length > 30, "the calls are found")
+  for (const key of called) assert.ok(key in CATALOGS.en, key)
+  for (const key of Object.keys(CATALOGS.en)) assert.ok(code.includes(`"${key}"`), key)
+})
+
+test("panel: everything it uses of the service exists there and in its stand-in", () => {
+  const panel = source("Panel.qml")
+  const start = panel.indexOf("id: pendingService")
+  const pending = panel.slice(start, panel.indexOf("\n  }\n", start))
+  const declares = (text, name) => new RegExp(`(property \\w+|function) ${name}\\b`).test(text)
+  const used = new Set([...panel.matchAll(/\bvpn\.(\w+)/g)].map(match => match[1]))
+  assert.ok(used.size > 20, "the uses are found")
+  for (const name of used) {
+    assert.ok(declares(source("Service.qml"), name), `Service.qml: ${name}`)
+    assert.ok(declares(pending, name), `pendingService: ${name}`)
+  }
+})
+
+test("panel: its own texts are plain text", () => {
+  const blocks = [...source("Panel.qml").matchAll(/\bText \{([^{}]*)/g)]
+  assert.ok(blocks.length >= 3, "the texts are found")
+  for (const [block] of blocks) assert.match(block, /textFormat: Text\.PlainText/)
 })
 
 // ── system/50-openfortivpn.rules ────────────────────────────────────────────

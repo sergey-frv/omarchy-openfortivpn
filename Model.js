@@ -204,6 +204,30 @@ function parseCheck(raw) {
   }
 }
 
+// The rows that show a result of parseCheck: [{ label, text, tone }], tone
+// "normal", "warning" or "error". DNS and TCP keep their names in every
+// language.
+function checkRows(result, tr) {
+  if (!result) return []
+  var t = translator(tr)
+  var rows = []
+  var dns = result.dns
+  if (dns.addresses.length > 0) rows.push({ label: "DNS", text: dns.addresses.join(", "), tone: "normal" })
+  else if (dns.status === "NOERROR") rows.push({ label: "DNS", text: t("check.dnsNoAddress", "the name has no IPv4 address"), tone: "error" })
+  else if (dns.status === "NXDOMAIN") rows.push({ label: "DNS", text: t("check.dnsNoName", "no such name (NXDOMAIN)"), tone: "error" })
+  else if (dns.status === "TIMEOUT") rows.push({ label: "DNS", text: t("check.dnsTimeout", "the DNS server of the VPN did not answer"), tone: "error" })
+  else if (dns.status !== "") rows.push({ label: "DNS", text: fill(t("check.dnsError", "error %1"), dns.status), tone: "error" })
+
+  var target = result.tcp.address + ":" + result.port
+  if (result.tcp.ok) rows.push({ label: "TCP", text: fill(t("check.tcpOk", "connected to %1"), target), tone: "normal" })
+  else if (result.tcp.address === "") rows.push({ label: "TCP", text: t("check.tcpNoAddress", "no address to connect to"), tone: "error" })
+  else rows.push({ label: "TCP", text: fill(t("check.tcpFailed", "no connection to %1: %2").replace("%2", function() { return result.tcp.error }), target), tone: "error" })
+
+  if (result.path === "vpn") rows.push({ label: t("check.route", "Route"), text: t("check.routeVpn", "through the VPN"), tone: "normal" })
+  else if (result.path === "direct") rows.push({ label: t("check.route", "Route"), text: t("check.routeDirect", "direct, not through the VPN"), tone: "warning" })
+  return rows
+}
+
 // Why a command of the CLI failed, for display: the text of its "Error: "
 // line, else the first line that is not a warning, else the exit code.
 function cliError(stderr, exitCode) {
@@ -673,6 +697,7 @@ if (typeof module !== "undefined") {
     routeKind: routeKind,
     parseRoutes: parseRoutes,
     parseCheck: parseCheck,
+    checkRows: checkRows,
     cliError: cliError,
     cliWarnings: cliWarnings,
     typedTarget: typedTarget,
