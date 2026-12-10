@@ -27,5 +27,8 @@
   "panel.publicIpUnknown": "недоступен",
   "panel.copyPublicIp": "Скопировать внешний IP",
   "notify.keyTaken": "Клавиша VPN %1 уже занята",
-  "notify.keyTakenBody": "На ней: %1. Другая клавиша: omarchy bar set sergey-frv.openfortivpn toggleKey \"SUPER + CTRL + V\""
+  "notify.keyTakenBody": "На ней: %1. Другая клавиша: omarchy bar set sergey-frv.openfortivpn toggleKey \"SUPER + CTRL + V\"",
+  "error.timeout": "fortivpn не ответил вовремя",
+  "error.changeTimeout": "Изменение заняло больше двух минут; внесено ли оно, видно по списку",
+  "error.unreadable": "Панель не смогла разобрать ответ fortivpn"
 }

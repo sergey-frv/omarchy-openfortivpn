@@ -27,5 +27,8 @@
   "panel.publicIpUnknown": "unavailable",
   "panel.copyPublicIp": "Copy public IP",
   "notify.keyTaken": "VPN key %1 is already taken",
-  "notify.keyTakenBody": "It runs: %1. Set another key: omarchy bar set sergey-frv.openfortivpn toggleKey \"SUPER + CTRL + V\""
+  "notify.keyTakenBody": "It runs: %1. Set another key: omarchy bar set sergey-frv.openfortivpn toggleKey \"SUPER + CTRL + V\"",
+  "error.timeout": "fortivpn did not answer in time",
+  "error.changeTimeout": "The change took more than two minutes; the list shows whether it was made",
+  "error.unreadable": "fortivpn printed an answer the panel cannot read"
 }

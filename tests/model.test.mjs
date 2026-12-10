@@ -30,7 +30,7 @@ function track(...lines) {
 
 test("parseStatus accepts the CLI contract", () => {
   const r = Model.parseStatus(status({ profile: "work", state: "up", url: null, message: null }))
-  assert.deepEqual(r, { ok: true, state: "up", profile: "work", url: "", message: "", ip: "", since: 0 })
+  assert.deepEqual(r, { ok: true, state: "up", profile: "work", url: "", message: "", ip: "", since: 0, mode: "" })
   const down = Model.parseStatus(status({ profile: null, state: "down", url: null, message: null }))
   assert.equal(down.ok, true)
   assert.equal(down.profile, "")
@@ -303,7 +303,8 @@ test("public address: parsed from Cloudflare's trace, validated, refetched after
   assert.equal(Model.parseTrace("fl=1\nh=1.1.1.1\nip=203.0.113.5\nts=1\n"), "203.0.113.5")
   assert.equal(Model.parseTrace("ip=2001:db8::1\n"), "2001:db8::1")
   for (const raw of ["", "ip=\n", "ip=203.0.113.5; rm -rf /\n", "ip=" + MARKUP, "no ip here", null]) assert.equal(Model.parseTrace(raw), "", String(raw))
-  assert.deepEqual(Model.publicIpArgv(), ["curl", "-fsS", "--max-time", "5", "--", "https://www.cloudflare.com/cdn-cgi/trace"])
+  // Bound to the tunnel: with a split tunnel the default route shows the address of the provider.
+  assert.deepEqual(Model.publicIpArgv(), ["curl", "-fsS", "--interface", "if!ppp0", "--max-time", "5", "--", "https://www.cloudflare.com/cdn-cgi/trace"])
   assert.deepEqual(Model.copyArgv("2001:db8::1"), ["wl-copy", "--", "2001:db8::1"])
   assert.equal(Model.publicIpStale(0, 1000), true)
   assert.equal(Model.publicIpStale(1000, 30000), false)
@@ -357,6 +358,227 @@ test("noticeArgv for a taken key names the key and the bind that holds it", () =
   assert.equal(argv[0], "notify-send")
   assert.match(argv[4], /SUPER \+ CTRL \+ V/)
   assert.match(argv[5], /Clipboard/)
+})
+
+test("tunnel mode: only for an up tunnel, and only the two the CLI knows", () => {
+  const mode = obj => Model.parseStatus(status({ profile: "work", ...obj })).mode
+  assert.equal(mode({ state: "up", mode: "full" }), "full")
+  assert.equal(mode({ state: "up", mode: "split" }), "split")
+  assert.equal(mode({ state: "connecting", mode: "split" }), "")
+  for (const bad of [null, undefined, "", "legacy", "SPLIT", true, 1, ["split"], MARKUP]) {
+    assert.equal(mode({ state: "up", mode: bad }), "", String(bad))
+  }
+})
+
+// What `fortivpn routes list --json` prints; change returns other text or changes the object
+function routesJson(change = r => r) {
+  const list = {
+    profile: "work", split: true, pending: "",
+    routes: [
+      { value: "corp.example.com", kind: "name", addresses: ["192.0.2.10", "192.0.2.11"] },
+      { value: "10.0.0.0/16", kind: "subnet", addresses: [] },
+      { value: "192.0.2.20", kind: "address", addresses: [] }
+    ]
+  }
+  return JSON.stringify(change(list) ?? list)
+}
+
+test("parseRoutes accepts the CLI contract", () => {
+  assert.deepEqual(Model.parseRoutes(routesJson()), { ok: true, ...JSON.parse(routesJson()) })
+  assert.deepEqual(Model.parseRoutes(routesJson(r => { r.split = false; r.pending = "reconnect"; r.routes = [] }) + "\n"),
+    { ok: true, profile: "work", split: false, pending: "reconnect", routes: [] })
+  assert.equal(Model.parseRoutes(routesJson(r => { r.pending = "apply" })).pending, "apply")
+  // Only the fields of the contract get through.
+  const extra = Model.parseRoutes(routesJson(r => { r.more = MARKUP; r.routes = [{ ...r.routes[1], more: MARKUP }] }))
+  assert.doesNotMatch(JSON.stringify(extra), /img/)
+})
+
+test("parseRoutes rejects the whole list when any part of it is not the contract", () => {
+  const bad = [undefined, "", "  ", "{", "[]", "null", "42", "Error: no such profile"]
+  for (const profile of [null, "", "-x", MARKUP, 5]) bad.push(routesJson(r => { r.profile = profile }))
+  for (const split of [null, "true", 1]) bad.push(routesJson(r => { r.split = split }))
+  for (const pending of [null, undefined, "later", MARKUP]) bad.push(routesJson(r => { r.pending = pending }))
+  for (const routes of [null, {}, "x", [null], [[]], ["corp.example.com"]]) bad.push(routesJson(r => { r.routes = routes }))
+  for (const value of [MARKUP, "", null, "--help", "-x.example.com", "Corp.example.com", "example", "a..example.com",
+    "example.com.", "*.example.com", "10.0.0.256", "10.0.0.0/16/8", "corp.example.com\n", "c\u00f6rp.example.com",
+    "a".repeat(64) + ".example.com", "a.".repeat(130) + "com"]) {
+    bad.push(routesJson(r => { r.routes[0].value = value }))
+  }
+  // The kind is the one of the value.
+  bad.push(routesJson(r => { r.routes[0].kind = "address" }), routesJson(r => { r.routes[1].kind = "address" }))
+  for (const addresses of [null, "192.0.2.10", [MARKUP], ["192.0.2.10", 5], ["::1"]]) {
+    bad.push(routesJson(r => { r.routes[0].addresses = addresses }))
+  }
+  for (const raw of bad) {
+    const parsed = Model.parseRoutes(raw)
+    assert.equal(parsed.ok, false, String(raw).slice(0, 200))
+    assert.ok(parsed.error.length > 0)
+  }
+})
+
+test("parseRoutes takes the longest list a profile can have and bounds the rest", () => {
+  // A profile file of 64 KiB and the 1024 routes of a tunnel, more than a status may hold
+  const long = routesJson(r => {
+    r.routes = Array.from({ length: 1024 }, (_, i) => ({
+      value: `host-${i}.department.corp.example.com`, kind: "name", addresses: [`10.0.${i >> 8}.${i & 255}`]
+    }))
+  })
+  assert.ok(long.length > 65536)
+  assert.equal(Model.parseRoutes(long).routes.length, 1024)
+  assert.equal(Model.parseRoutes(routesJson(r => { r.more = "x".repeat(600000) })).ok, false)
+  assert.equal(Model.parseRoutes(routesJson(r => { r.routes = Array.from({ length: 1025 }, () => r.routes[2]) })).ok, false)
+})
+
+// What `fortivpn check --json` prints
+function checkJson(change = c => c) {
+  const check = {
+    target: "git.example.com:443", host: "git.example.com", port: 443,
+    dns: { status: "NOERROR", servers: ["192.0.2.53", "192.0.2.54"], addresses: ["192.0.2.10"] },
+    tcp: { ok: true, address: "192.0.2.10", error: null },
+    path: "direct"
+  }
+  return JSON.stringify(change(check) ?? check)
+}
+
+test("parseCheck accepts the CLI contract, null becomes an empty text", () => {
+  assert.deepEqual(Model.parseCheck(checkJson()), {
+    ok: true, host: "git.example.com", port: 443,
+    dns: { status: "NOERROR", servers: ["192.0.2.53", "192.0.2.54"], addresses: ["192.0.2.10"] },
+    tcp: { ok: true, address: "192.0.2.10", error: "" },
+    path: "direct"
+  })
+  // NXDOMAIN: nothing to connect to
+  const unknown = Model.parseCheck(checkJson(c => {
+    c.dns = { status: "NXDOMAIN", servers: ["192.0.2.53"], addresses: [] }
+    c.tcp = { ok: false, address: null, error: "No address to connect to" }
+    c.path = null
+  }))
+  assert.deepEqual(unknown.tcp, { ok: false, address: "", error: "No address to connect to" })
+  assert.equal(unknown.path, "")
+  // An IPv4 address is not asked for in DNS
+  const address = Model.parseCheck(checkJson(c => {
+    c.host = "192.0.2.10"
+    c.dns = { status: null, servers: [], addresses: [] }
+    c.tcp = { ok: false, address: "192.0.2.10", error: "Connection refused" }
+    c.path = "vpn"
+  }))
+  assert.equal(address.ok, true)
+  assert.equal(address.dns.status, "")
+  assert.equal(address.path, "vpn")
+})
+
+test("parseCheck rejects what is not the contract and bounds the reason of a failure", () => {
+  const bad = [undefined, "", "{", "[]", "null", "42", "Error: VPN is not connected",
+    checkJson(c => { c.more = "x".repeat(70000) })]
+  for (const host of [null, "", MARKUP, "10.0.0.0/16", "--help", "a b"]) bad.push(checkJson(c => { c.host = host }))
+  for (const port of [null, "443", 0, 65536, 1.5, -1]) bad.push(checkJson(c => { c.port = port }))
+  for (const dns of [null, [], "x"]) bad.push(checkJson(c => { c.dns = dns }))
+  for (const status of [MARKUP, "", 5, "x".repeat(40)]) bad.push(checkJson(c => { c.dns.status = status }))
+  for (const list of [null, "192.0.2.53", [MARKUP], [5]]) {
+    bad.push(checkJson(c => { c.dns.servers = list }), checkJson(c => { c.dns.addresses = list }))
+  }
+  for (const tcp of [null, [], { ok: "true", address: null, error: null }, { ok: true, address: null, error: null },
+    { ok: false, address: MARKUP, error: "x" }]) {
+    bad.push(checkJson(c => { c.tcp = tcp }))
+  }
+  for (const path of ["", "both", MARKUP, 1]) bad.push(checkJson(c => { c.path = path }))
+  for (const raw of bad) assert.equal(Model.parseCheck(raw).ok, false, String(raw).slice(0, 300))
+
+  const long = Model.parseCheck(checkJson(c => { c.tcp = { ok: false, address: "192.0.2.10", error: "a\nb\u001b[31m" + "x".repeat(1000) } }))
+  assert.ok(long.tcp.error.length <= Model.MAX_MESSAGE)
+  assert.doesNotMatch(long.tcp.error, /[\n\u001b]/)
+})
+
+test("typedTarget leaves nothing of a pasted URL but its scheme, host and port", () => {
+  for (const [typed, target] of [
+    ["  git.example.com\n", "git.example.com"],
+    ["git.example.com:8443", "git.example.com:8443"],
+    ["https://git.example.com/team/repo?token=secret#secret", "https://git.example.com"],
+    ["https://login:secret@git.example.com:8443/", "https://git.example.com:8443"],
+    ["https://login:sec@ret@git.example.com", "https://git.example.com"],
+    ["HTTP://git.example.com?token=secret", "HTTP://git.example.com"],
+    ["https://git.example.com\\@secret", "https://git.example.com"],
+    ["ssh://git@git.example.com/secret", "ssh://git.example.com"],
+    ["login:secret@git.example.com/secret", "git.example.com"],
+    ["git.example.com/login?next=https://secret.example.com/secret", "git.example.com"],
+    ["git.example.com#secret", "git.example.com"],
+    ["192.0.2.10/secret/secret", "192.0.2.10"],
+    // A subnet, and what looks like a misspelt one: the CLI says what is wrong with it
+    ["10.0.0.0/16", "10.0.0.0/16"],
+    ["10.0.0.0/l6", "10.0.0.0/l6"],
+    ["[2001:db8::1]:443", "[2001:db8::1]:443"],
+    ["https://", "https://"],
+    ["/secret", ""]
+  ]) {
+    assert.equal(Model.typedTarget(typed), target, typed)
+  }
+  assert.ok(Model.typedTarget("a".repeat(1e6)).length <= 1000)
+  for (const blank of ["", "  \n", null, undefined, 5, {}]) assert.equal(Model.typedTarget(blank), "")
+})
+
+const CLI = "/home/user/.local/bin/fortivpn"
+
+test("argv of routes, split and check: the typed text is one argument after --", () => {
+  assert.deepEqual(Model.routesArgv(CLI, "work"), [CLI, "routes", "list", "--profile", "work", "--json"])
+  assert.deepEqual(Model.checkArgv(CLI, " git.example.com "), [CLI, "check", "--json", "--", "git.example.com"])
+
+  // setsid: the command goes on when the shell that waits for it is restarted
+  const change = ["setsid", "--fork", "--wait", CLI]
+  assert.deepEqual(Model.changeArgv(CLI, "work", "add", "git.example.com"),
+    [...change, "routes", "add", "--profile", "work", "--", "git.example.com"])
+  assert.deepEqual(Model.changeArgv(CLI, "work", "remove", "10.0.0.0/16"),
+    [...change, "routes", "remove", "--profile", "work", "--", "10.0.0.0/16"])
+  assert.deepEqual(Model.changeArgv(CLI, "work", "apply"), [...change, "routes", "apply", "--profile", "work"])
+  assert.deepEqual(Model.changeArgv(CLI, "work", "on"), [...change, "split", "on", "--profile", "work"])
+  assert.deepEqual(Model.changeArgv(CLI, "work", "off", "ignored"), [...change, "split", "off", "--profile", "work"])
+
+  for (const typed of ["--json", "--profile", "-x", "--", "$(id)", "a; rm -rf b", "`id`", "'x' \"y\"", "*", MARKUP]) {
+    for (const argv of [Model.checkArgv(CLI, typed), Model.changeArgv(CLI, "work", "add", typed)]) {
+      assert.equal(argv.indexOf("--"), argv.length - 2, typed)
+      assert.ok(typed.startsWith(argv.at(-1)), typed)
+      assert.ok(!argv.includes("sh") && !argv.includes("bash") && !argv.includes("-c"))
+    }
+  }
+  for (const argv of [Model.checkArgv(CLI, "https://login:secret@git.example.com/secret?secret"),
+    Model.changeArgv(CLI, "work", "add", "https://login:secret@git.example.com/secret?secret")]) {
+    assert.doesNotMatch(argv.join(" "), /login|secret/)
+  }
+})
+
+test("argv of routes, split and check is empty without anything to run", () => {
+  for (const profile of ["", "-x", "--json", "a b", MARKUP, null]) {
+    assert.deepEqual(Model.routesArgv(CLI, profile), [])
+    assert.deepEqual(Model.changeArgv(CLI, profile, "on"), [])
+  }
+  for (const action of ["", "list", "toString", "down", null]) assert.deepEqual(Model.changeArgv(CLI, "work", action, "a.example.com"), [])
+  for (const blank of ["", "  ", null, undefined]) {
+    assert.deepEqual(Model.checkArgv(CLI, blank), [])
+    assert.deepEqual(Model.changeArgv(CLI, "work", "add", blank), [])
+  }
+  // Only a value of the list is removed
+  for (const value of ["", "--all", "https://git.example.com/", MARKUP, null]) assert.deepEqual(Model.changeArgv(CLI, "work", "remove", value), [])
+  assert.deepEqual(Model.routesArgv("", "work"), [])
+  assert.deepEqual(Model.checkArgv("", "git.example.com"), [])
+  assert.deepEqual(Model.changeArgv("", "work", "on"), [])
+})
+
+test("cliError finds the reason in stderr, cliWarnings the warnings", () => {
+  assert.equal(Model.cliError("Error: VPN is not connected\n", 1), "VPN is not connected")
+  assert.equal(Model.cliError("Warning: a:1: x\nError: the reason\n", 1), "the reason")
+  assert.equal(Model.cliError("bash: line 1: oops\nmore\n", 1), "bash: line 1: oops")
+  assert.equal(Model.cliError("Warning: only this\n", 1), "exit 1")
+  assert.equal(Model.cliError("", 127), "exit 127")
+  assert.equal(Model.cliError(null, 15), "exit 15")
+  // The end of a refused change says what became of the file: it stays readable
+  const refused = "Could not apply the change to the tunnel: " + "x".repeat(400) + ". The profile file is as it was before"
+  assert.equal(Model.cliError("Error: " + refused, 1), refused)
+  assert.ok(Model.cliError("Error: " + "x".repeat(5000), 1).length <= 1000)
+  assert.equal(Model.cliError("Error: a\u001b[31mb\u0007", 1), "a[31mb")
+
+  assert.deepEqual(Model.cliWarnings("Warning: first\nnoise\nWarning: sec\u0007ond\nError: x\n"), ["first", "second"])
+  assert.deepEqual(Model.cliWarnings(""), [])
+  assert.deepEqual(Model.cliWarnings(null), [])
+  assert.equal(Model.cliWarnings("Warning: x\n".repeat(5000)).length, 20)
 })
 
 // ── system/50-openfortivpn.rules ────────────────────────────────────────────

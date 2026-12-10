@@ -47,6 +47,8 @@ Item {
   // Address and start time of an up tunnel; "" and 0 in every other state.
   readonly property string tunnelIp: tracker.last && tracker.last.state === "up" ? (tracker.last.ip || "") : ""
   readonly property int tunnelSince: tracker.last && tracker.last.state === "up" ? (tracker.last.since || 0) : 0
+  // "full" or "split" while the tunnel is up, otherwise "".
+  readonly property string tunnelMode: tracker.last && tracker.last.state === "up" ? (tracker.last.mode || "") : ""
   readonly property bool notifyOnConnect: setting("notifyOnConnect", true) !== false
   // The address the internet sees while the tunnel is up, from one lookup per
   // connect (see refreshPublicIp); off with the publicIpLookup setting.
@@ -67,6 +69,29 @@ Item {
   property string _statusOutput: ""
   property string _statusError: ""
   property string _profilesOutput: ""
+
+  // Split tunnel list of one profile: the panel names it with showRoutes(),
+  // and the list is then read again with every status until showRoutes("").
+  property string routesProfile: ""
+  // The last good list, see Model.parseRoutes, with `warnings` about lines of
+  // the profile file; null until there is one. routesError is why the last
+  // read failed: the list may then be out of date.
+  property var routes: null
+  property string routesError: ""
+  property bool _routesOutdated: false
+
+  // A change of the split tunnel, see changeRoutes(). changeError stays until
+  // the next change or showRoutes(); it belongs to changeProfile.
+  readonly property bool changing: changeProcess.running
+  property string changeProfile: ""
+  property string changeError: ""
+
+  // A check of an address through the VPN, see checkAddress(). checkResult is
+  // what Model.parseCheck returns, with `warnings`, or null. checkError says
+  // why there is no result; a connection that failed is a result.
+  readonly property bool checking: vpnCheckProcess.running
+  property var checkResult: null
+  property string checkError: ""
 
   // English, for the IPC status() call.
   readonly property string statusText: displayState + (profile !== "" ? " " + profile : "")
@@ -139,6 +164,73 @@ Item {
     // A new tunnel, or another profile's, routes differently: look again.
     if (parsed.state === "up" && (prevState !== "up" || prevProfile !== parsed.profile)) refreshPublicIp(true)
     else if (parsed.state !== "up") clearPublicIp()
+    // A result belongs to the tunnel it went through.
+    if (parsed.state !== "up" || prevProfile !== parsed.profile) root.checkResult = null
+    // What is left to apply and the addresses of the names depend on the
+    // tunnel, and the list can be changed in a terminal too.
+    refreshRoutes()
+  }
+
+  // Chooses the profile whose list is kept in `routes`; "" for none, when the
+  // panel no longer shows one.
+  function showRoutes(name) {
+    root.routesProfile = Model.validProfile(name)
+    root.routes = null
+    root.routesError = ""
+    if (!changeProcess.running) root.changeError = ""
+    // The end of the old read starts the new one.
+    root._routesOutdated = routesProcess.running
+    routesProcess.running = false
+    refreshRoutes()
+  }
+
+  function refreshRoutes() {
+    // In the middle of a change the file is ahead of the tunnel; the end of
+    // the change reads the list again.
+    if (!root.installed || root.routesProfile === "" || routesProcess.running || changeProcess.running) return
+    routesProcess.command = Model.routesArgv(root.cliPath, root.routesProfile)
+    routesProcess.running = true
+  }
+
+  // Changes the split tunnel of a profile; the actions are those of
+  // Model.changeArgv: "add" with typed text, "remove" with a value of the
+  // list, "apply", "on" and "off". False when nothing was started: another
+  // change is running, or there is nothing to do. `changing` is true until the
+  // CLI has applied the change or undone it, then changeError is "" or the
+  // reason, and the list is read again.
+  function changeRoutes(name, action, value) {
+    if (!root.installed || changeProcess.running) return false
+    var argv = Model.changeArgv(root.cliPath, name, action, value)
+    if (argv.length === 0) return false
+    root.changeProfile = name
+    root.changeError = ""
+    root._routesOutdated = routesProcess.running
+    changeProcess.command = argv
+    changeProcess.running = true
+    return true
+  }
+
+  // Asks the DNS of the VPN for the typed name, address or URL and connects
+  // to it through the VPN; changes nothing. False when nothing was started:
+  // blank text, or another check is running (clearCheck() ends it).
+  function checkAddress(text) {
+    if (!root.installed || vpnCheckProcess.running) return false
+    var argv = Model.checkArgv(root.cliPath, text)
+    if (argv.length === 0) return false
+    root.checkResult = null
+    root.checkError = ""
+    vpnCheckProcess.dropped = false
+    vpnCheckProcess.command = argv
+    vpnCheckProcess.running = true
+    return true
+  }
+
+  // Ends a running check and forgets the last one.
+  function clearCheck() {
+    vpnCheckProcess.dropped = true
+    vpnCheckProcess.running = false
+    root.checkResult = null
+    root.checkError = ""
   }
 
   // Looks the public address up when the tunnel is up: always with force,
@@ -402,6 +494,113 @@ Item {
       var parsed = Model.parseProfiles(String(profilesStdout.text || root._profilesOutput || ""))
       // Bad output keeps the last list.
       if (parsed.ok) root.profiles = parsed.profiles
+    }
+  }
+
+  // A command of the CLI with a timeout of its own: pollWatchdog may end a
+  // process right after its start, or a check in the middle.
+  component CliProcess: Process {
+    id: cli
+    property int timeoutMs: 10000
+    property bool timedOut: false
+    readonly property Timer watchdog: Timer {
+      interval: cli.timeoutMs
+      onTriggered: {
+        cli.timedOut = true
+        cli.running = false
+      }
+    }
+    signal finished(int exitCode, string output, string errors)
+
+    stdout: StdioCollector { id: cliStdout; waitForEnd: true }
+    stderr: StdioCollector { id: cliStderr; waitForEnd: true }
+    onStarted: {
+      cli.timedOut = false
+      cli.watchdog.restart()
+    }
+    onExited: function(exitCode) {
+      cli.watchdog.stop()
+      cli.finished(exitCode, String(cliStdout.text || ""), String(cliStderr.text || ""))
+    }
+  }
+
+  function cliFailure(process, exitCode, errors) {
+    return process.timedOut ? tr("error.timeout", "fortivpn did not answer in time") : Model.cliError(errors, exitCode)
+  }
+
+  function unreadable(error) {
+    console.warn("sergey-frv.openfortivpn", error)
+    return tr("error.unreadable", "fortivpn printed an answer the panel cannot read")
+  }
+
+  CliProcess {
+    id: routesProcess
+    onFinished: function(exitCode, output, errors) {
+      // Another profile was chosen or the list was changed meanwhile.
+      if (root._routesOutdated) {
+        root._routesOutdated = false
+        root.refreshRoutes()
+        return
+      }
+      if (exitCode !== 0) {
+        root.routesError = root.cliFailure(routesProcess, exitCode, errors)
+        return
+      }
+      var parsed = Model.parseRoutes(output)
+      if (!parsed.ok) {
+        root.routesError = root.unreadable(parsed.error)
+        return
+      }
+      parsed.warnings = Model.cliWarnings(errors)
+      // The same list keeps its object: a new one rebuilds the rows on screen.
+      if (JSON.stringify(parsed) !== JSON.stringify(root.routes)) root.routes = parsed
+      root.routesError = ""
+    }
+  }
+
+  CliProcess {
+    id: changeProcess
+    // More than the wait for another command (60 s) and the change itself
+    // (45 s) take together. A change made while the tunnel is still coming up
+    // can take longer: then only the waiting ends, the CLI goes on (see
+    // Model.changeArgv), and the list shows what has become of the change.
+    timeoutMs: 120000
+    onFinished: function(exitCode, output, errors) {
+      if (exitCode === 0) {
+        // Its route may be another one now.
+        root.checkResult = null
+      } else if (changeProcess.timedOut) {
+        root.changeError = root.tr("error.changeTimeout", "The change took more than two minutes; the list shows whether it was made")
+      } else {
+        root.changeError = Model.cliError(errors, exitCode)
+      }
+      root.refreshRoutes()
+      // The mode of the tunnel
+      delayedRefresh.restart()
+    }
+  }
+
+  CliProcess {
+    id: vpnCheckProcess
+    // clearCheck() was called
+    property bool dropped: false
+    // Two DNS servers and four addresses that do not answer take 36 s, each
+    // further server 4 s.
+    timeoutMs: 60000
+    onFinished: function(exitCode, output, errors) {
+      if (dropped) return
+      // Any output is a result, also with exit code 1: no connection.
+      if (output.trim() === "") {
+        root.checkError = root.cliFailure(vpnCheckProcess, exitCode, errors)
+        return
+      }
+      var parsed = Model.parseCheck(output)
+      if (!parsed.ok) {
+        root.checkError = root.unreadable(parsed.error)
+        return
+      }
+      parsed.warnings = Model.cliWarnings(errors)
+      root.checkResult = parsed
     }
   }
 }
