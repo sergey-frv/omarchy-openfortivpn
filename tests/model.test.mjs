@@ -285,7 +285,7 @@ test("uptime for the panel header", () => {
 })
 
 test("copying the address: wl-copy argv for an IPv4 address only", () => {
-  assert.deepEqual(Model.copyArgv("10.212.134.194"), ["wl-copy", "--", "10.212.134.194"])
+  assert.deepEqual(Model.copyArgv("10.0.0.42"), ["wl-copy", "--", "10.0.0.42"])
   for (const ip of ["", "-x", "10.0.0.1; rm -rf /", "$(id)", MARKUP, null]) assert.deepEqual(Model.copyArgv(ip), [], String(ip))
 })
 
