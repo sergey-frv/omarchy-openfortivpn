@@ -2,7 +2,7 @@
 
 # Tests for bin/fortivpn, the SAML wrapper system/openfortivpn-saml (run against a fake openfortivpn named by
 # OPENFORTIVPN_BIN and a fake openfortivpn-split named by OPENFORTIVPN_SPLIT), the settings of the systemd units and
-# install.sh/uninstall.sh (run with every system command replaced by a recording stub).
+# install.sh/uninstall.sh (run on a temporary directory in place of /, with stubs for the system commands).
 # Run: bash tests/fortivpn.test.sh
 # Plain bash, no framework. Every case runs in a child `bash -c` that sources bin/fortivpn,
 # so the code under test runs with `set -euo pipefail` as in production and an `exit` ends only that case.
@@ -1270,82 +1270,242 @@ test_wrapper_paths_match() {
   assert_eq "uninstall.sh removes the wrapper the drop-in runs" "$exec_start" "$removed"
 }
 
-# The system commands install.sh and uninstall.sh call. Their stubs record "<name> <arguments>" in $STUB_LOG and
-# change nothing: sudo never runs the command it gets. omarchy-shell fails, as without a running shell
-SYSTEM_COMMANDS=(sudo omarchy omarchy-shell omarchy-plugin-list systemctl pacman pkexec)
+# The programs of /usr/bin install.sh and uninstall.sh may really run: all they change is in the temporary HOME
+SCRIPT_PROGRAMS=(awk basename bash cmp date dirname head id ln mkdir mktemp mv rm sleep)
 
-# script_case <install.sh|uninstall.sh> [file to remove from the plugin copy] [profile file] [locale]
-# Runs the script from a copy of the plugin in a temporary HOME, with an environment of only HOME, the XDG
-# directories in it, a PATH that starts with the stubs and LC_ALL=[locale] when one is given. [profile file] is
-# the text of ~/.config/openfortivpn-profiles.conf; without it there is none. Refuses to run when any system
-# command resolves to anything but its stub. Sets OUT, STATUS, LOG (the stub calls), PLUGIN (the plugin copy) and
-# INSTALLED, a directory with a copy of every file the script handed to `sudo install`
-script_case() {
-  local dir home stubs cmd resolved
-  dir="$(mktemp -d "$TMP/script.XXXXXX")"
-  home="$dir/home"
-  stubs="$dir/stubs"
-  PLUGIN="$home/.config/omarchy/plugins/sergey-frv.openfortivpn"
-  mkdir -p "$stubs" "$PLUGIN"
-  cp -a "$ROOT/install.sh" "$ROOT/uninstall.sh" "$ROOT/manifest.json" "$ROOT/bin" "$ROOT/system" "$PLUGIN/"
-  [[ -z "${2:-}" ]] || rm -f "$PLUGIN/$2"
-  [[ -z "${3:-}" ]] || printf '%s\n' "$3" >"$home/.config/openfortivpn-profiles.conf"
-  for cmd in "${SYSTEM_COMMANDS[@]}"; do
-    printf '#!/bin/bash\nprintf "%%s %%s\\n" "%s" "$*" >>"$STUB_LOG"\n' "$cmd" >"$stubs/$cmd"
-    [[ "$cmd" != omarchy-shell ]] || printf 'exit 1\n' >>"$stubs/$cmd"
-    # shellcheck disable=SC2016 # expanded by the stub
-    [[ "$cmd" != sudo ]] ||
-      echo 'if [[ "$1" == install ]]; then cp "${@: -2:1}" "$STUB_LOG.d/$(basename "${@: -1}")"; fi' >>"$stubs/$cmd"
-    chmod +x "$stubs/$cmd"
-  done
-  : >"$dir/log"
-  INSTALLED="$dir/log.d"
-  mkdir "$INSTALLED"
-
-  local -a environment=(HOME="$home" XDG_CONFIG_HOME="$home/.config" XDG_STATE_HOME="$home/.local/state"
-    PATH="$stubs:/usr/bin" STUB_LOG="$dir/log")
-  [[ -z "${4:-}" ]] || environment+=(LC_ALL="$4")
-  for cmd in "${SYSTEM_COMMANDS[@]}"; do
-    resolved="$(env -i "${environment[@]}" bash -c 'type -P "$1"' resolve "$cmd")"
-    if [[ "$resolved" != "$stubs/$cmd" ]]; then
-      fail "$1: $cmd resolves to its stub" "resolved: $resolved"
-      OUT="" STATUS="" LOG=""
-      return 1
-    fi
-  done
-
-  OUT="$(env -i "${environment[@]}" bash "$PLUGIN/$1" </dev/null 2>&1)"
-  STATUS=$?
-  LOG="$(<"$dir/log")"
+# link_programs <directory> <program>...: links to programs of /usr/bin
+link_programs() {
+  local program
+  for program in "${@:2}"; do ln -s "/usr/bin/$program" "$1/$program"; done
 }
 
-test_install_wrapper() {
-  local exec_start wrapper_line dropin_line
-  exec_start="$(sed -n 's/^ExecStart=\([^ ]\+\).*/\1/p' "$SAML_CONF" | tail -n 1)"
-  script_case install.sh || return
-  assert_eq "install.sh with stubs: exits 0" 0 "$STATUS"
-  wrapper_line="$(grep -nxF "sudo install -D -m 755 -o root -g root $PLUGIN/system/openfortivpn-saml $exec_start" \
-    <<<"$LOG" | cut -d: -f1)"
-  dropin_line="$(grep -nxF \
-    "sudo install -D -m 644 $PLUGIN/system/saml.conf /etc/systemd/system/openfortivpn@.service.d/saml.conf" \
-    <<<"$LOG" | cut -d: -f1)"
-  if [[ -n "$wrapper_line" ]]; then
-    pass "install.sh installs the wrapper root-owned, mode 755, where the drop-in runs it"
-  else
-    fail "install.sh installs the wrapper root-owned, mode 755, where the drop-in runs it" "calls: $LOG"
-  fi
-  if [[ -n "$wrapper_line" && -n "$dropin_line" ]] && ((wrapper_line < dropin_line)); then
-    pass "install.sh installs the wrapper before the drop-in that runs it"
-  else
-    fail "install.sh installs the wrapper before the drop-in that runs it" \
-      "wrapper at call '$wrapper_line', drop-in at call '$dropin_line'"
-  fi
-  assert_eq "install.sh installs the wrapper once" 1 "$(grep -c "openfortivpn-saml" <<<"$LOG")"
+# write_stub <file>: an executable bash script with the text of stdin
+write_stub() {
+  { printf '#!/usr/bin/bash\n' && cat; } >"$1"
+  chmod +x "$1"
+}
 
-  script_case install.sh system/openfortivpn-saml || return
-  assert_eq "install.sh without the wrapper in the plugin: exits 1" 1 "$STATUS"
-  assert_contains "install.sh without the wrapper in the plugin: names it" "system/openfortivpn-saml not found" "$OUT"
-  assert_eq "install.sh without the wrapper in the plugin: changes nothing" "" "$LOG"
+# script_setup [file to remove from the plugin copy] [profile file]
+# A temporary machine for install.sh and uninstall.sh. PLUGIN is a copy of the plugin in the temporary HOME, SYSTEM
+# stands for /: in the copies of the two scripts every path in /etc, /usr and /run starts with it. [profile file] is
+# the text of ~/.config/openfortivpn-profiles.conf; without it there is none.
+# Nothing can reach the real system: PATH holds only the stubs and links to SCRIPT_PROGRAMS, and a command that has
+# neither fails the test. The stub of sudo runs install, rm and rmdir on paths in the directory of the case, does
+# nothing for systemctl and refuses everything else
+script_setup() {
+  local cmd unwanted="${1:-}"
+  SCRIPT_DIR="$(mktemp -d "$TMP/script.XXXXXX")"
+  SCRIPT_HOME="$SCRIPT_DIR/home"
+  SYSTEM="$SCRIPT_DIR/system"
+  PLUGIN="$SCRIPT_HOME/.config/omarchy/plugins/sergey-frv.openfortivpn"
+  STUB_ENV=()
+  mkdir -p "$SCRIPT_DIR/stubs" "$SCRIPT_DIR/tmp" "$SYSTEM" "$PLUGIN"
+  cp -a "$ROOT/install.sh" "$ROOT/uninstall.sh" "$ROOT/manifest.json" "$ROOT/bin" "$ROOT/system" "$PLUGIN/"
+  sed -i -E "2,\$s#(^|[^[:alnum:]_.~}/-])/(etc|usr|run)/#\1$SYSTEM/\2/#g" "$PLUGIN/install.sh" "$PLUGIN/uninstall.sh"
+  [[ -z "$unwanted" ]] || rm -f "${PLUGIN:?}/${unwanted:?}"
+  [[ -z "${2:-}" ]] || printf '%s\n' "$2" >"$SCRIPT_HOME/.config/openfortivpn-profiles.conf"
+
+  link_programs "$SCRIPT_DIR/stubs" "${SCRIPT_PROGRAMS[@]}"
+  for cmd in omarchy omarchy-plugin-list; do
+    write_stub "$SCRIPT_DIR/stubs/$cmd" <<<"printf '%s\n' \"$cmd \$*\" >>\"\$SCRIPT_DIR/log\"; exit \"\${OMARCHY_RC:-0}\""
+  done
+  # As without a running shell
+  write_stub "$SCRIPT_DIR/stubs/omarchy-shell" <<<'exit 1'
+  write_stub "$SCRIPT_DIR/stubs/systemctl" <<'STUB'
+printf '%s\n' "systemctl $*" >>"$SCRIPT_DIR/log"
+[[ "$1" != list-units ]] || printf '%s' "${UNITS:-}"
+STUB
+  write_stub "$SCRIPT_DIR/stubs/sudo" <<'STUB'
+refuse() {
+  printf '%s\n' "$1" >>"$SCRIPT_DIR/refused"
+  exit 97
+}
+line="sudo $*"
+printf '%s\n' "$line" >>"${SCRIPT_DIR:?}/log"
+# SUDO_CALLS=<n>: the script is interrupted after <n> calls
+printf x >>"$SCRIPT_DIR/calls"
+calls="$(<"$SCRIPT_DIR/calls")"
+((${#calls} <= ${SUDO_CALLS:-1000})) || exit 1
+command="$1"
+shift
+case "$command" in
+systemctl) exit 0 ;;
+# Only root can give files away
+install) [[ "$*" != *" -o root -g root "* ]] || set -- "${@:1:3}" "${@:8}" ;;
+rm | rmdir) ;;
+*) refuse "$line" ;;
+esac
+for arg in "$@"; do
+  [[ "$arg" != *..* && ("$arg" != */* || "$arg" == "$SCRIPT_DIR"/*) ]] || refuse "$line"
+done
+exec "/usr/bin/$command" "$@"
+STUB
+}
+
+# script_run <install.sh|uninstall.sh>
+# Runs the script on the machine of script_setup with an environment of only HOME, the XDG directories in it, PATH
+# and the array STUB_ENV. Sets OUT, STATUS and LOG, the calls of the stubs as "<name> <arguments>" without the prefix
+# SYSTEM
+script_run() {
+  : >"$SCRIPT_DIR/log"
+  rm -f "${SCRIPT_DIR:?}/calls" "${SCRIPT_DIR:?}/refused"
+  # bash calls the function for a command it does not find, also when the script hides the message
+  # shellcheck disable=SC2016 # expanded by the script
+  OUT="$(cd "$SCRIPT_DIR" && env -i HOME="$SCRIPT_HOME" XDG_CONFIG_HOME="$SCRIPT_HOME/.config" \
+    XDG_STATE_HOME="$SCRIPT_HOME/.local/state" PATH="$SCRIPT_DIR/stubs" TMPDIR="$SCRIPT_DIR/tmp" \
+    SCRIPT_DIR="$SCRIPT_DIR" \
+    'BASH_FUNC_command_not_found_handle%%=() { printf "%s\n" "no stub: $*" >>"$SCRIPT_DIR/refused"; return 127; }' \
+    "${STUB_ENV[@]}" /usr/bin/bash "$PLUGIN/$1" </dev/null 2>&1)"
+  STATUS=$?
+  LOG="$(<"$SCRIPT_DIR/log")"
+  LOG="${LOG//"$SYSTEM"/}"
+  [[ ! -e "$SCRIPT_DIR/refused" ]] ||
+    fail "$1 runs only commands the test knows, on paths of the test" "$(<"$SCRIPT_DIR/refused")"
+}
+
+# script_case <install.sh|uninstall.sh> [file to remove from the plugin copy] [profile file] [locale]
+script_case() {
+  script_setup "${2:-}" "${3:-}"
+  [[ -z "${4:-}" ]] || STUB_ENV=(LC_ALL="$4")
+  script_run "$1"
+}
+
+# The profiles of the tests: one without and one with a split line
+PROFILES=$'test-full | vpn.example.com |\n\ntest-split | 192.0.2.1 |\nsplit = true\nroute = 10.0.0.0/16'
+
+# Where install.sh puts the files of system/, with their modes
+declare -A TARGETS=(
+  [openfortivpn-profiles.sh]="644 /usr/local/lib/openfortivpn-profiles.sh"
+  [openfortivpn-split]="755 /usr/local/lib/openfortivpn-split"
+  [openfortivpn-split@.service]="644 /etc/systemd/system/openfortivpn-split@.service"
+  [openfortivpn-split-refresh@.service]="644 /etc/systemd/system/openfortivpn-split-refresh@.service"
+  [openfortivpn-split-refresh@.timer]="644 /etc/systemd/system/openfortivpn-split-refresh@.timer"
+  [openfortivpn-saml]="755 /usr/local/lib/openfortivpn-saml"
+  [saml.conf]="644 /etc/systemd/system/openfortivpn@.service.d/saml.conf"
+  [50-openfortivpn.rules]="644 /etc/polkit-1/rules.d/50-openfortivpn.rules"
+)
+SPLIT_SOURCE=/etc/openfortivpn/split-source
+
+# installed_files: "<mode> <path>" of every file on the temporary machine, sorted by path
+installed_files() {
+  find "$SYSTEM" -type f -printf '%m /%P\n' | LC_ALL=C sort -k 2
+}
+
+# run_installed <command> <profile>: runs the installed openfortivpn-split as the wrapper and the units do, with stubs
+# for what needs root or would touch the network. Sets OUT, STATUS and LOG
+run_installed() {
+  local stubs="$TMP/root-stubs" cmd
+  if [[ ! -d "$stubs" ]]; then
+    mkdir "$stubs"
+    link_programs "$stubs" flock head id mkdir rm timeout
+    for cmd in ip resolvectl setpriv systemctl; do
+      write_stub "$stubs/$cmd" <<<"printf '%s\n' \"$cmd \$*\" >>\"\$SCRIPT_DIR/log\""
+    done
+    # shellcheck disable=SC2016 # expanded by the stub
+    printf '%s\n' 'while [[ "$1" != -- ]]; do shift; done' 'shift' 'exec "$@"' >>"$stubs/setpriv"
+  fi
+  : >"$SCRIPT_DIR/log"
+  OUT="$(env -i PATH="$stubs" SCRIPT_DIR="$SCRIPT_DIR" INVOCATION_ID=1 \
+    OPENFORTIVPN_RUN_DIR="$SYSTEM/run/openfortivpn-split" OPENFORTIVPN_ETC_DIR="$SYSTEM/etc/openfortivpn" \
+    OPENFORTIVPN_PROFILES_LIB="$SYSTEM/usr/local/lib/openfortivpn-profiles.sh" \
+    /usr/bin/bash "$SYSTEM/usr/local/lib/openfortivpn-split" "$@" </dev/null 2>&1)"
+  STATUS=$?
+  LOG="$(<"$SCRIPT_DIR/log")"
+}
+
+# install_previous: the files of the version before split tunnels, for an upgrade
+install_previous() {
+  local file mode target
+  for file in openfortivpn-saml saml.conf 50-openfortivpn.rules; do
+    read -r mode target <<<"${TARGETS[$file]}"
+    mkdir -p "$(dirname "$SYSTEM$target")"
+    printf 'previous %s\n' "$file" >"$SYSTEM$target"
+    chmod "$mode" "$SYSTEM$target"
+  done
+}
+
+# is_current <file of system/>: whether this version of the file is installed
+is_current() {
+  cmp -s "$ROOT/system/$1" "$SYSTEM${TARGETS[$1]#* }"
+}
+
+# broken_links: what the installed files of this version need and is not there; nothing when an interrupted install or
+# removal has left a machine on which a profile without a split line connects and the polkit rule is safe
+broken_links() {
+  local file needed
+  local -A needs=(
+    [openfortivpn-split]="openfortivpn-profiles.sh"
+    [openfortivpn-split@.service]="openfortivpn-split"
+    [openfortivpn-split-refresh@.service]="openfortivpn-split"
+    [openfortivpn-saml]="openfortivpn-split"
+    [saml.conf]="openfortivpn-saml openfortivpn-split openfortivpn-split-refresh@.service
+      openfortivpn-split-refresh@.timer"
+    [50-openfortivpn.rules]="openfortivpn-split@.service"
+  )
+  for file in "${!needs[@]}"; do
+    is_current "$file" || continue
+    for needed in ${needs[$file]}; do
+      is_current "$needed" || printf '%s needs %s\n' "$file" "$needed"
+    done
+  done
+  if is_current openfortivpn-saml; then
+    run_installed prepare test-full
+    [[ "$STATUS $OUT" == "0 legacy" ]] || printf 'prepare of a profile without split: %s %s\n' "$STATUS" "$OUT"
+  fi
+}
+
+test_install_files() {
+  local file mode target expected
+  script_case install.sh "" "$PROFILES"
+  assert_eq "install.sh with stubs: exits 0" 0 "$STATUS"
+
+  # Owners, modes and order. First what others need: the scripts, the source file and the units before the wrapper and
+  # the drop-in, the polkit rule last, when systemd knows the units
+  expected="sudo install -D -m 644 -o root -g root TMP/test-full.conf /etc/openfortivpn/test-full.conf
+sudo install -D -m 644 -o root -g root TMP/test-split.conf /etc/openfortivpn/test-split.conf
+sudo install -D -m 644 -o root -g root PLUGIN/openfortivpn-profiles.sh /usr/local/lib/openfortivpn-profiles.sh
+sudo install -D -m 755 -o root -g root PLUGIN/openfortivpn-split /usr/local/lib/openfortivpn-split
+sudo install -D -m 644 -o root -g root TMP/split-source $SPLIT_SOURCE"
+  for file in openfortivpn-split@.service openfortivpn-split-refresh@.service openfortivpn-split-refresh@.timer; do
+    expected+=$'\n'"sudo install -D -m 644 -o root -g root PLUGIN/$file /etc/systemd/system/$file"
+  done
+  expected+="
+sudo install -D -m 755 -o root -g root PLUGIN/openfortivpn-saml /usr/local/lib/openfortivpn-saml
+sudo install -D -m 644 PLUGIN/saml.conf /etc/systemd/system/openfortivpn@.service.d/saml.conf
+sudo systemctl daemon-reload
+sudo install -D -m 644 PLUGIN/50-openfortivpn.rules /etc/polkit-1/rules.d/50-openfortivpn.rules"
+  assert_eq "install.sh: owners, modes and order of the files, no other systemctl call" "$expected" \
+    "$(grep -E '^(sudo|systemctl)' <<<"$LOG" | sed -E "s#$SCRIPT_DIR/tmp/[^/]+/#TMP/#; s#$PLUGIN/system/#PLUGIN/#")"
+  assert_eq "install.sh asks for the packages openfortivpn and bind before it changes anything" \
+    "omarchy pkg add openfortivpn bind" "$(head -n 1 <<<"$LOG")"
+
+  expected="644 /etc/openfortivpn/test-full.conf
+644 /etc/openfortivpn/test-split.conf
+644 $SPLIT_SOURCE"
+  for file in "${!TARGETS[@]}"; do
+    read -r mode target <<<"${TARGETS[$file]}"
+    expected+=$'\n'"$mode $target"
+    if is_current "$file"; then
+      pass "install.sh installs system/$file as $target"
+    else
+      fail "install.sh installs system/$file as $target"
+    fi
+  done
+  assert_eq "install.sh: these files and no other" "$(LC_ALL=C sort -k 2 <<<"$expected")" "$(installed_files)"
+  assert_eq "split-source: the user and the profile file" \
+    "$(id -un)"$'\n'"$SCRIPT_HOME/.config/openfortivpn-profiles.conf" "$(cat "$SYSTEM$SPLIT_SOURCE" 2>&1)"
+
+  # The installed files work together, and the root script understands split-source
+  run_installed prepare test-full
+  assert_eq "installed script: a profile without split" "0 legacy" "$STATUS $OUT"
+  assert_contains "installed script: reads the profile file as the user" "setpriv --reuid=$(id -un) " "$LOG"
+  run_installed prepare test-split
+  assert_eq "installed script: a profile with split" "0 managed" "$STATUS $OUT"
+
+  script_case install.sh
+  assert_eq "install.sh without a profile file: exits 0" 0 "$STATUS"
+  run_installed prepare test-full
+  assert_eq "install.sh without a profile file: the installed script accepts it" "0 legacy" "$STATUS $OUT"
 }
 
 # The profile file is checked before anything is installed
@@ -1358,51 +1518,177 @@ test_install_non_ascii_profile() {
   local line name
   for line in "${!lines[@]}"; do
     name="install.sh in $UTF8_LOCALE with the profile line '$line'"
-    script_case install.sh "" "$line" "$UTF8_LOCALE" || return
+    script_case install.sh "" "$line" "$UTF8_LOCALE"
     assert_eq "$name: exits 1" 1 "$STATUS"
     assert_contains "$name: says why" "${lines[$line]}" "$OUT"
     assert_eq "$name: installs nothing" "" "$(grep '^sudo' <<<"$LOG")"
   done
 
-  script_case install.sh "" "work-2_x | vpn.example.com:443 |" "$UTF8_LOCALE" || return
+  script_case install.sh "" "work-2_x | vpn.example.com:443 |" "$UTF8_LOCALE"
   assert_eq "install.sh in $UTF8_LOCALE with an ASCII profile: exits 0" 0 "$STATUS"
   assert_contains "install.sh in $UTF8_LOCALE with an ASCII profile: writes it" "/etc/openfortivpn/work-2_x.conf" "$LOG"
 }
 
-# Profile names that no real /etc/openfortivpn/<name>.conf has: install.sh compares with the installed files
 test_install_profiles() {
   local file conf message
   file=$'# comment\ntest-full | vpn.example.com:10443/staff | --extra\n\ntest-split | 192.0.2.1 |\nsplit = true\nroute = corp.example.com\nroute = 10.0.0.0/16'
-  script_case install.sh "" "$file" || return
+  script_case install.sh "" "$file"
   assert_eq "install.sh with split and route lines: exits 0" 0 "$STATUS"
-  conf="$(tail -n +3 "$INSTALLED/test-full.conf" 2>&1)"
+  conf="$(tail -n +3 "$SYSTEM/etc/openfortivpn/test-full.conf" 2>&1)"
   assert_eq "install.sh writes host, port and realm of a profile" \
     $'host = vpn.example.com\nport = 10443\nrealm = staff' "$conf"
-  conf="$(tail -n +3 "$INSTALLED/test-split.conf" 2>&1)"
+  conf="$(tail -n +3 "$SYSTEM/etc/openfortivpn/test-split.conf" 2>&1)"
   assert_eq "install.sh writes no split and route into the config of openfortivpn" "host = 192.0.2.1" "$conf"
   assert_contains "install.sh names both profiles" "Profiles: test-full test-split." "$OUT"
   assert_contains "install.sh warns about extra arguments with the file and the line" \
     "openfortivpn-profiles.conf:2: extra arguments '--extra' are ignored" "$OUT"
 
   message="openfortivpn-profiles.conf:3: invalid route '10.0.0.1/16': host bits are set"
-  script_case install.sh "" $'test-split | 192.0.2.1 |\nsplit = true\nroute = 10.0.0.1/16' || return
+  script_case install.sh "" $'test-split | 192.0.2.1 |\nsplit = true\nroute = 10.0.0.1/16'
   assert_eq "install.sh with a bad route: exits 1" 1 "$STATUS"
   assert_contains "install.sh with a bad route: names the file, the line and the reason" "$message" "$OUT"
   assert_eq "install.sh with a bad route: installs nothing" "" "$(grep '^sudo' <<<"$LOG")"
-
-  script_case install.sh system/openfortivpn-profiles.sh || return
-  assert_eq "install.sh without the parser in the plugin: exits 1" 1 "$STATUS"
-  assert_contains "install.sh without the parser in the plugin: names it" \
-    "system/openfortivpn-profiles.sh not found" "$OUT"
-  assert_eq "install.sh without the parser in the plugin: changes nothing" "" "$LOG"
 }
 
-test_uninstall_wrapper() {
-  local exec_start
-  exec_start="$(sed -n 's/^ExecStart=\([^ ]\+\).*/\1/p' "$SAML_CONF" | tail -n 1)"
-  script_case uninstall.sh || return
+test_install_missing_file() {
+  local file
+  for file in "${!TARGETS[@]}"; do
+    script_case install.sh "system/$file" "$PROFILES"
+    assert_eq "install.sh without system/$file: exits 1, changes nothing" "1 " "$STATUS $LOG"
+    assert_contains "install.sh without system/$file: names it" "system/$file not found" "$OUT"
+  done
+
+  script_setup "" "$PROFILES"
+  STUB_ENV=(OMARCHY_RC=1)
+  script_run install.sh
+  assert_eq "install.sh without the packages: exits 1, changes nothing" "1 omarchy pkg add openfortivpn bind" \
+    "$STATUS $LOG"
+}
+
+# With a relative path or a second line in split-source no profile would connect
+test_install_config_home() {
+  local path
+  for path in .config $'/tmp/a\nb'; do
+    script_setup
+    STUB_ENV=(XDG_CONFIG_HOME="$path")
+    script_run install.sh
+    assert_eq "install.sh with XDG_CONFIG_HOME=${path@Q}: exits 1, changes nothing" "1 " "$STATUS $LOG"
+    assert_contains "install.sh with XDG_CONFIG_HOME=${path@Q}: says why" "XDG_CONFIG_HOME" "$OUT"
+  done
+
+  script_setup "" "$PROFILES"
+  mkdir "$SCRIPT_HOME/other dir"
+  mv "$SCRIPT_HOME/.config/openfortivpn-profiles.conf" "$SCRIPT_HOME/other dir/"
+  STUB_ENV=(XDG_CONFIG_HOME="$SCRIPT_HOME/other dir")
+  script_run install.sh
+  run_installed prepare test-split
+  assert_eq "install.sh with another XDG_CONFIG_HOME: the installed script reads the file there" "0 managed" \
+    "$STATUS $OUT"
+}
+
+# A rerun and an upgrade while the tunnel is up
+test_install_again() {
+  local before state file
+  script_case install.sh "" "$PROFILES"
+  state="$SYSTEM/run/openfortivpn-split/test-split"
+  mkdir -p "$state"
+  echo "managed 1" >"$state/mode"
+  before="$(installed_files)"
+  script_run install.sh
+  assert_eq "install.sh again: exits 0" 0 "$STATUS"
+  assert_eq "install.sh again: the same files, the state of the tunnel included" "$before" "$(installed_files)"
+  assert_eq "install.sh again: stops, starts and restarts nothing" "sudo systemctl daemon-reload" \
+    "$(grep systemctl <<<"$LOG")"
+  assert_not_contains "install.sh again: unchanged profiles are not written" "test-full.conf" "$LOG"
+
+  setup_upgrade
+  # bash reads a running script piece by piece: the wrapper of the open tunnel must keep its old text
+  ln "$SYSTEM/usr/local/lib/openfortivpn-saml" "$SCRIPT_DIR/running"
+  script_run install.sh
+  assert_eq "upgrade: exits 0" 0 "$STATUS"
+  assert_eq "upgrade: stops, starts and restarts nothing" "sudo systemctl daemon-reload" "$(grep systemctl <<<"$LOG")"
+  assert_eq "upgrade: the running wrapper is not changed" "previous openfortivpn-saml" "$(<"$SCRIPT_DIR/running")"
+  for file in "${!TARGETS[@]}"; do
+    is_current "$file" || fail "upgrade: $file is replaced"
+  done
+
+  # The tunnel of the previous version has no state
+  run_installed up test-split
+  assert_eq "upgrade: up for a login that began before it" "0  resolvectl domain ppp0 ~." "$STATUS $OUT $LOG"
+  run_installed down test-split
+  assert_eq "upgrade: down for a tunnel that came up before it" "0 " "$STATUS $OUT"
+}
+
+setup_new() { script_setup "" "$PROFILES"; }
+setup_upgrade() {
+  script_setup "" "$PROFILES"
+  install_previous
+}
+setup_installed() {
+  script_setup "" "$PROFILES"
+  script_run install.sh
+  mkdir -p "$SYSTEM/run/openfortivpn-split/test-split"
+  touch "$SYSTEM/run/openfortivpn-split/.lock" "$SYSTEM/run/openfortivpn-split/test-split/mode"
+}
+
+# interrupted <install.sh|uninstall.sh> <setup function>: stops the script at each of its sudo calls in turn, on a new
+# machine each time, and runs uninstall.sh after that. Prints what was wrong in between and every file that is left;
+# the last line is the number of sudo calls of a complete run
+interrupted() {
+  local calls problems
+  for ((calls = 0; calls < 40; calls++)); do
+    "$2"
+    STUB_ENV=(SUDO_CALLS="$calls")
+    script_run "$1"
+    ((STATUS)) || break
+    problems="$(broken_links)"
+    STUB_ENV=()
+    script_run uninstall.sh
+    ((STATUS == 0)) || problems+=" uninstall.sh: $STATUS $OUT"
+    problems+="$(installed_files)"
+    [[ -z "$problems" ]] || printf 'after %s calls: %s\n' "$calls" "$problems"
+  done
+  grep -c '^sudo' <<<"$LOG"
+}
+
+test_interrupted() {
+  # 2 profiles, 8 files of system/, split-source and daemon-reload
+  assert_eq "install.sh stopped at any call: profiles without split connect, uninstall.sh removes everything" 12 \
+    "$(interrupted install.sh setup_new)"
+  assert_eq "upgrade stopped at any call: profiles without split connect, uninstall.sh removes everything" 12 \
+    "$(interrupted install.sh setup_upgrade)"
+  # 2 profiles, 8 files of system/, split-source, the directories of the drop-in and of the state, 2 calls of systemctl
+  assert_eq "uninstall.sh stopped at any call: no file needs a removed one, a rerun removes the rest" 15 \
+    "$(interrupted uninstall.sh setup_installed)"
+}
+
+test_uninstall() {
+  local tunnel_line first_line
+  setup_installed
+  # Not generated by install.sh, not ours
+  echo "host = vpn.example.com" | tee "$SYSTEM/etc/openfortivpn/own.conf" >"$SYSTEM/etc/openfortivpn/config"
+  touch "$SYSTEM/etc/systemd/system/openfortivpn-other.service"
+  STUB_ENV=(UNITS="openfortivpn@test-split.service loaded active running VPN")
+  script_run uninstall.sh
   assert_eq "uninstall.sh with stubs: exits 0" 0 "$STATUS"
-  assert_eq "uninstall.sh removes the wrapper the drop-in runs" 1 "$(grep -cxF "sudo rm -f $exec_start" <<<"$LOG")"
+  assert_eq "uninstall.sh removes its files and keeps all others" "/etc/openfortivpn/config
+/etc/openfortivpn/own.conf
+/etc/systemd/system/openfortivpn-other.service" "$(installed_files | cut -d ' ' -f 2)"
+  assert_eq "uninstall.sh removes the state and the directory of the drop-in" "" \
+    "$(find "$SYSTEM" -name openfortivpn-split -o -name 'openfortivpn@.service.d')"
+  assert_eq "uninstall.sh keeps the profile file" "$PROFILES" "$(<"$SCRIPT_HOME/.config/openfortivpn-profiles.conf")"
+  assert_eq "uninstall.sh removes the package openfortivpn and keeps bind" "omarchy pkg drop openfortivpn" \
+    "$(grep 'omarchy pkg' <<<"$LOG")"
+
+  tunnel_line="$(grep -n 'systemctl .*stop openfortivpn@test-split.service$' <<<"$LOG" | cut -d: -f1)"
+  first_line="$(grep -n -m 1 '^sudo' <<<"$LOG" | cut -d: -f1)"
+  if [[ -n "$tunnel_line" ]] && ((tunnel_line < first_line)); then
+    pass "uninstall.sh stops the tunnel before it removes anything: the stop needs the files"
+  else
+    fail "uninstall.sh stops the tunnel before it removes anything: the stop needs the files" "calls: $LOG"
+  fi
+  assert_contains "uninstall.sh forgets the failed units" \
+    $'sudo systemctl daemon-reload\nsudo systemctl reset-failed openfortivpn@* openfortivpn-split*' "$LOG"
 }
 
 # assert_settings <file> <section> <all settings of the section, in any order>: comments are left out
@@ -1550,10 +1836,14 @@ test_wrapper_term_during_prepare
 test_wrapper_invalid_profile
 test_wrapper_profile_names
 test_wrapper_paths_match
-test_install_wrapper
+test_install_files
 test_install_non_ascii_profile
 test_install_profiles
-test_uninstall_wrapper
+test_install_missing_file
+test_install_config_home
+test_install_again
+test_interrupted
+test_uninstall
 test_split_units
 test_saml_conf_settings
 test_scripts_parse
