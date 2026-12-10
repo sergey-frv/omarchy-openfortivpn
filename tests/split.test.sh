@@ -657,6 +657,7 @@ SPLIT="$ROOT/system/openfortivpn-split"
 STUBS="$TMP/stubs"
 TOOLS="$TMP/tools"
 
+RUN=0123456789abcdef0123456789abcdef # InvocationID of openfortivpn@work.service
 GATEWAY=203.0.113.5
 PUSHED="pushed.example.net" # the DNS suffix the gateway sent
 BASE_ROUTES='10.0.0.2 dev ppp0 proto kernel scope link src 10.0.0.1
@@ -674,13 +675,21 @@ $GATEWAY via 192.0.2.1 dev wlan0 proto 213"
 make_stubs() {
   local tool
   mkdir -p "$STUBS" "$TOOLS"
-  for tool in bash env timeout head grep mv sort sleep; do
+  for tool in bash timeout head grep mv sort sleep flock mkdir rm; do
     ln -s "$(command -v "$tool")" "$TOOLS/$tool"
   done
+
+  # Sourced by every stub: notes the programs that got the descriptor of the lock
+  cat >"$STUBS/common" <<'STUB'
+for fd in "/proc/$$/fd"/*; do
+  [[ ! "$fd" -ef "$CASE/run/.lock" ]] || echo "${0##*/} $*" >>"$CASE/../leaks"
+done
+STUB
 
   # Sourced by the stubs of the commands that run one after another. The call number $FAIL_AT fails, all calls from
   # $FAIL_FROM on fail, $DIE_AT does its work and then fails, $TERM_AT sends SIGTERM to the script and goes on
   cat >"$STUBS/step" <<'STUB'
+source "${0%/*}/common"
 calls=0
 while IFS= read -r _; do calls=$((calls + 1)); done <"$CASE/calls"
 calls=$((calls + 1))
@@ -773,7 +782,8 @@ lookup "$(<"$CASE/gateway")"
 [[ "$FOUND" != *" dev ppp0 "* ]] || echo "$verb $prefix" >>"$CASE/loops"
 STUB
 
-  # The files domain, default-route and dns hold one value per line. Like the real one, breaks a long line
+  # The files domain, default-route and dns hold one value per line. Like the real one, breaks a long line and, while
+  # default-route is auto, not set by anyone, derives it from the domains
   cat >"$STUBS/resolvectl" <<'STUB'
 #!/bin/bash
 source "${0%/*}/step"
@@ -785,6 +795,11 @@ shift 2
 if (($#)); then
   [[ "$verb" != dns ]] || exit 1
   if [[ "$*" == "" ]]; then : >"$CASE/$verb"; else printf '%s\n' "$@" >"$CASE/$verb"; fi
+  exit
+fi
+if [[ "$verb $(<"$CASE/$verb")" == "default-route auto" ]]; then
+  ! grep -q '^~' "$CASE/domain" || { echo 'Link 7 (ppp0): no'; exit; }
+  echo 'Link 7 (ppp0): yes'
   exit
 fi
 printf 'Link 7 (ppp0):'
@@ -800,14 +815,15 @@ STUB
   # Answers are the files dns.d/<server>/<name>; a server without a directory is silent
   cat >"$STUBS/dig" <<'STUB'
 #!/bin/bash
-printf '%s\n' "dig $*" >>"$CASE/digs"
+source "${0%/*}/common"
+printf '%s\n' "dig $* default-route=$(<"$CASE/default-route")" >>"$CASE/digs"
 for arg; do
   [[ "$arg" != @* ]] || server="${arg#@}"
   [[ "$previous" != -q ]] || name="$arg"
   previous="$arg"
 done
 [[ -z "${DIG_SLEEP:-}" ]] || sleep "$DIG_SLEEP"
-[[ -z "${DIG_TERM:-}" ]] || { kill -TERM "$(<"$CASE/pid")"; sleep 0.2; }
+[[ -z "${DIG_TERM:-}" ]] || { kill -TERM "$(<"$CASE/pid")"; sleep "$DIG_TERM"; }
 if [[ ! -d "$CASE/dns.d/$server" ]]; then
   echo ";; no servers could be reached"
   exit 9
@@ -815,38 +831,64 @@ fi
 [[ ! -e "$CASE/dns.d/$server/$name" ]] || printf '%s\n' "$(<"$CASE/dns.d/$server/$name")"
 STUB
 
-  cat >"$STUBS/runuser" <<'STUB'
+  cat >"$STUBS/id" <<'STUB'
 #!/bin/bash
-printf '%s\n' "runuser $*" >>"$CASE/runusers"
-[[ "$1 $2 $3" == "-u alice --" ]] || exit 1
-shift 3
+source "${0%/*}/common"
+[[ "$*" == "-g -- alice" ]] || { echo "id: '$3': no such user" >&2; exit 1; }
+echo 1234
+STUB
+  cat >"$STUBS/setpriv" <<'STUB'
+#!/bin/bash
+source "${0%/*}/common"
+printf '%s\n' "setpriv $*" >>"$CASE/setprivs"
+[[ "$1 $2 $3 $4 $5" == "--reuid=alice --regid=1234 --init-groups --inh-caps=-all --" ]] || exit 127
+shift 5
 exec "$@"
 STUB
 
   cat >"$STUBS/ss" <<'STUB'
 #!/bin/bash
+source "${0%/*}/common"
 [[ "$*" == -Htnp ]] || exit 1
 printf '%s\n' "$(<"$CASE/sockets")"
 STUB
+  # The file units/<profile> holds the properties of the unit; without it the unit never ran
   cat >"$STUBS/systemctl" <<'STUB'
 #!/bin/bash
-[[ "$*" == "show -P MainPID openfortivpn@work.service" ]] || exit 1
-echo "${MAIN_PID-4000}"
+source "${0%/*}/common"
+if [[ "$*" == "show -P MainPID openfortivpn@work.service" ]]; then
+  echo "${MAIN_PID-4000}"
+elif [[ "$*" =~ ^"show -p ActiveState -p InvocationID openfortivpn@"([^.]+)\.service$ ]]; then
+  [[ -z "${BUS_DOWN:-}" ]] || exit 1
+  unit="$CASE/units/${BASH_REMATCH[1]}"
+  [[ ! -e "$unit" ]] || { printf '%s\n' "$(<"$unit")"; exit; }
+  printf 'ActiveState=inactive\nInvocationID=\n'
+else
+  echo "systemctl $*" >>"$CASE/calls"
+  exit 1
+fi
 STUB
   cat >"$STUBS/pgrep" <<'STUB'
 #!/bin/bash
+source "${0%/*}/common"
 [[ "$*" == "-P 4000 -x openfortivpn" ]] || exit 1
 echo 4001
 STUB
-  # Not called by the script so far
-  printf '#!/bin/bash\necho "sysctl $*" >>"$CASE/calls"\nexit 1\n' >"$STUBS/sysctl"
+  cat >"$STUBS/sysctl" <<'STUB'
+#!/bin/bash
+source "${0%/*}/step"
+[[ "$*" == "-qw net.ipv4.conf.ppp0.rp_filter=2" ]]
+STUB
   chmod +x "$STUBS"/*
 }
 
 # new_split_case <settings of the profile work>: a managed tunnel right after the start, with nothing applied
 new_split_case() {
   CASE="$(mktemp -d "$TMP/split.XXXXXX")"
-  mkdir -p "$CASE/run/work" "$CASE/etc" "$CASE/dns.d/10.0.0.53" "$CASE/dns.d/10.0.0.54"
+  mkdir -p "$CASE/run/work" "$CASE/etc" "$CASE/units" "$CASE/dns.d/10.0.0.53" "$CASE/dns.d/10.0.0.54"
+  echo "managed $RUN" >"$CASE/run/work/mode"
+  set_unit work active "$RUN"
+  echo "ESTAB 0 0 192.0.2.2:40000 $GATEWAY:443 users:((\"openfortivpn\",pid=4001,fd=7))" >"$CASE/sockets"
   printf 'alice\n%s\n' "$CASE/profiles.conf" >"$CASE/etc/split-source"
   printf '%s\n' "$GATEWAY" >"$CASE/run/work/gateway"
   printf '%s\n' "$GATEWAY" >"$CASE/gateway"
@@ -856,6 +898,9 @@ new_split_case() {
   printf 'yes\n' >"$CASE/default-route"
   set_list "$1"
 }
+
+# set_unit <profile> <ActiveState> <InvocationID>
+set_unit() { printf 'ActiveState=%s\nInvocationID=%s\n' "$2" "$3" >"$CASE/units/$1"; }
 
 # set_list <settings>: the section of the profile work
 set_list() {
@@ -867,7 +912,7 @@ set_answer() { printf '%s\n' "${@:3}" >"$CASE/dns.d/$1/$2"; }
 
 # run_split [VAR=value]... -- <command>...: runs the command in the environment of the case.
 # Sets OUT, STATUS and, as they are afterwards, TABLE, APPLIED (the state file) and DNS ("<default-route> <domains>").
-# CALLS are the calls of ip and resolvectl, without the reads
+# CALLS are the calls of ip, resolvectl and sysctl, without the reads
 run_split() {
   local -a vars=()
   while [[ "$1" != -- ]]; do
@@ -879,7 +924,7 @@ run_split() {
   : >"$CASE/digs"
   : >"$CASE/loops"
   OUT="$(env -i PATH="$STUBS:$TOOLS" CASE="$CASE" OPENFORTIVPN_RUN_DIR="$CASE/run" OPENFORTIVPN_ETC_DIR="$CASE/etc" \
-    OPENFORTIVPN_PROFILES_LIB="$PROFILES_LIB" LC_ALL="$UTF8_LOCALE" "${vars[@]}" \
+    OPENFORTIVPN_PROFILES_LIB="$PROFILES_LIB" LC_ALL="$UTF8_LOCALE" INVOCATION_ID="$RUN" "${vars[@]}" \
     bash -c 'echo "$$" >"$CASE/pid"; exec "$@"' split-test "$@" 2>&1 </dev/null)"
   STATUS=$?
   TABLE="$(<"$CASE/routes")"
@@ -949,16 +994,16 @@ route files.example.net
 address corp.example.com 10.2.0.10
 address corp.example.com 10.2.0.11' "$APPLIED"
   assert_eq "split: the state is readable for everyone" 644 "$(stat -c %a "$CASE/run/work/applied")"
-  assert_eq "split: no temporary file is left" $'applied\ngateway' "$(ls -A "$CASE/run/work")"
+  assert_eq "split: no temporary file is left" $'applied\ngateway\nmode' "$(ls -A "$CASE/run/work")"
   assert_contains "split: the cache is flushed" "resolvectl flush-caches" "$CALLS"
-  assert_eq "split: DNS servers first, then the list, then DNS settings" \
-    "10.0.0.53 10.0.0.54 10.1.0.0/16 198.51.100.77 198.51.100.78 10.2.0.10 10.2.0.11 resolvectl" \
-    "$(awk '/^ip/ {print $5} /^resolvectl/ {print "resolvectl"; exit}' <<<"$CALLS" | paste -sd' ')"
+  assert_eq "split: default-route, the routes to the DNS servers, the list, the domains" \
+    "default-route 10.0.0.53 10.0.0.54 10.1.0.0/16 198.51.100.77 198.51.100.78 10.2.0.10 10.2.0.11 domain default-route flush-caches" \
+    "$(sed -E 's/^resolvectl (-- )?([^ ]+).*/\2/; s/^ip -4 route add ([^ ]+).*/\1/' <<<"$CALLS" | paste -sd' ')"
 
   run_apply
   assert_applied "the same list again" "$LIST_ROUTES
 $CORP_ROUTES" "$LIST_DNS" "$NO_ADDRESS_FILES"
-  assert_not_contains "the same list again: no route changes" "ip -4 route" "$CALLS"
+  assert_eq "the same list again: nothing is changed and the cache stays" "" "$CALLS"
 
   set_list $'split = true\nroute = 10.1.0.0/16'
   run_apply
@@ -1007,7 +1052,7 @@ test_full_set() {
   printf 'lab | vpn.example.com |\n' >"$CASE/profiles.conf"
   run_apply
   assert_applied "no section of the profile: full tunnel" "$FULL_ROUTES" "yes ~."
-  rm "$CASE/profiles.conf"
+  rm "${CASE:?}/profiles.conf"
   run_apply
   assert_applied "no profile file: full tunnel" "$FULL_ROUTES" "yes ~."
 
@@ -1042,7 +1087,7 @@ test_dns_answers() {
   set_answer 10.0.0.54 corp.example.com 10.2.0.10
   run_apply
   assert_contains "no address from the first server: the second is asked" "10.2.0.10 dev ppp0" "$TABLE"
-  rmdir "$CASE/dns.d/10.0.0.53"
+  rmdir "${CASE:?}/dns.d/10.0.0.53"
   run_apply
   assert_contains "the first server is silent: the second is asked" "10.2.0.10 dev ppp0" "$TABLE"
 
@@ -1051,7 +1096,7 @@ test_dns_answers() {
   run_apply
   assert_applied "a new address: the old one stays" "$CORP_ROUTES
 $DNS_ROUTES" "no ~corp.example.com"
-  rm -r "$CASE/dns.d/10.0.0.54"
+  rm -r "${CASE:?}/dns.d/10.0.0.54"
   run_apply
   assert_applied "silent DNS: the addresses stay" "$CORP_ROUTES
 $DNS_ROUTES" "no ~corp.example.com"
@@ -1074,7 +1119,7 @@ $DNS_ROUTES" "no ~corp.example.com"
   set_answer 10.0.0.53 corp.example.com 10.2.0.10 192.0.2.77
   run_apply
   sed -i 's/via 192\.0\.2\.1 /via 192.0.2.77 /' "$CASE/routes"
-  rm "$CASE/dns.d/10.0.0.53/corp.example.com"
+  rm "${CASE:?}/dns.d/10.0.0.53/corp.example.com"
   run_apply
   assert_eq "a known address became the physical gateway: not used" "0 address corp.example.com 10.2.0.10" \
     "$STATUS $(grep ^address <<<"$APPLIED")"
@@ -1246,23 +1291,25 @@ test_gateway_in_tunnel() {
 }
 
 test_rollback() {
-  local scenario from to how n total bad
-  # Every call of ip and resolvectl fails once, dies after its work once and is met by SIGTERM once
-  for scenario in start:split start:full split:full full:split split:shorter; do
+  local scenario from to how n total bad command
+  # Every call of ip, resolvectl and sysctl fails once, dies after its work once and is met by SIGTERM once
+  for scenario in up:split up:full split:full full:split split:shorter; do
     from="${scenario%:*}" to="${scenario#*:}"
     prepare_rollback "$from" "$to"
+    command=apply
+    [[ "$from" != up ]] || command=up
     run_split -- true
     remember
     cp -a "$CASE" "$CASE.before"
-    run_apply
+    run_split -- "$SPLIT" "$command" work
     assert_eq "rollback, $scenario: succeeds without a failure" 0 "$STATUS"
     total="$(wc -l <"$CASE/calls")"
     bad=()
     for how in FAIL_AT DIE_AT TERM_AT; do
       for ((n = 1; n <= total; n++)); do
-        rm -r "$CASE"
+        rm -r "${CASE:?}"
         cp -a "$CASE.before" "$CASE"
-        run_apply "$how=$n"
+        run_split "$how=$n" -- "$SPLIT" "$command" work
         [[ "$STATUS" == 1 && "$TABLE|$DNS|$APPLIED" == "$BEFORE" && "$OUT" == *"ERROR:  "* && ! -s "$CASE/loops" &&
           "$OUT" != *"not fully restored"* ]] || bad+=("$how=$n: $STATUS $OUT $(<"$CASE/loops")")
       done
@@ -1275,12 +1322,16 @@ test_rollback() {
   done
 }
 
-# prepare_rollback <state before> <state asked for>
+# prepare_rollback <state before> <state asked for>. up: prepare has run, nothing is applied
 prepare_rollback() {
   local list=$'route = corp.example.com\nroute = 10.1.0.0/16'
   new_split_case $'split = true\n'"$list"
   set_answer 10.0.0.53 corp.example.com 10.2.0.10
   case "$1" in
+  up)
+    rm "${CASE:?}/run/work/gateway"
+    set_unit work activating "$RUN"
+    ;;
   split) run_apply ;;
   full)
     run_apply
@@ -1297,7 +1348,7 @@ prepare_rollback() {
 }
 
 test_rollback_details() {
-  local changes
+  local changes total
   prepare_rollback split full
   run_split -- true
   remember
@@ -1310,6 +1361,9 @@ test_rollback_details() {
   assert_unchanged "rollback of the last step" \
     "ERROR:  cannot find the route to 192.0.2.1: injected failure"
 
+  assert_eq "rollback: the cache is flushed after the DNS settings are back" "resolvectl flush-caches" \
+    "$(grep ^resolvectl <<<"$CALLS" | tail -n 1)"
+
   run_split -- bash -c 'source "$1"; remove_routes() { return 1; }; main apply work' split-test "$SPLIT"
   assert_unchanged "an unexpected error" "ERROR:  unexpected error, code 1"
 
@@ -1318,11 +1372,22 @@ test_rollback_details() {
     "ERROR:  cannot find the route to 192.0.2.1: injected failure; the previous routes and DNS settings are not fully restored, reconnect the VPN" \
     "$(tail -n 1 <<<"$OUT")"
 
+  # default-route was never set, so it would change together with the domains
+  new_split_case "split = false"
+  echo auto >"$CASE/default-route"
+  run_apply
+  assert_eq "default-route was never set: it does not follow the domains" "yes ~." "$DNS"
+  total="$(wc -l <"$CASE/calls")"
+  new_split_case "split = false"
+  echo auto >"$CASE/default-route"
+  run_apply FAIL_AT="$total"
+  assert_eq "rollback: default-route is what it was before the domains changed" "1 yes $PUSHED" "$STATUS $DNS"
+
   # SIGTERM while the names are resolved, and the state directory that cannot be written
   prepare_rollback split shorter
   run_split -- true
   remember
-  run_apply DIG_TERM=1
+  run_apply DIG_TERM=0.2
   assert_unchanged "SIGTERM while the names are resolved" "ERROR:  stopped by a signal"
   mkdir "$CASE/run/work/applied.new"
   run_apply
@@ -1352,7 +1417,8 @@ test_source_file() {
   new_split_case "split = true"
   run_apply
   assert_eq "the profile file is read as the user" \
-    "runuser -u alice -- env LC_ALL=C head -c 65537 -- $CASE/profiles.conf" "$(<"$CASE/runusers")"
+    "setpriv --reuid=alice --regid=1234 --init-groups --inh-caps=-all -- head -c 65537 -- $CASE/profiles.conf" \
+    "$(<"$CASE/setprivs")"
   remember
 
   set_list $'split = true\nrout = x\nroute = 10.0.0.0/a[$(echo x >"$CASE/pwned")]'
@@ -1378,12 +1444,12 @@ ERROR:  $CASE/profiles.conf:6: invalid route '10.0.0.0/a[\$(echo x >\"\$CASE/pwn
   run_apply
   assert_unchanged "a NUL byte" "ERROR:  $CASE/profiles.conf holds a NUL byte"
 
-  rm "$CASE/profiles.conf"
+  rm "${CASE:?}/profiles.conf"
   mkdir "$CASE/profiles.conf"
   run_apply
   assert_unchanged "a directory" \
     "ERROR:  cannot read $CASE/profiles.conf: head: error reading '$CASE/profiles.conf': Is a directory"
-  rmdir "$CASE/profiles.conf"
+  rmdir "${CASE:?}/profiles.conf"
   mkfifo "$CASE/profiles.conf"
   run_split -- bash -c 'source "$1"; SOURCE_TIMEOUT=1; main apply work' split-test "$SPLIT"
   assert_unchanged "a FIFO" "ERROR:  cannot read $CASE/profiles.conf: no answer in 1 s"
@@ -1395,7 +1461,10 @@ ERROR:  $CASE/profiles.conf:6: invalid route '10.0.0.0/a[\$(echo x >\"\$CASE/pwn
     assert_unchanged "split-source '${text//$'\n'/, }'" \
       "ERROR:  $CASE/etc/split-source is invalid: run install.sh of the plugin again"
   done
-  rm "$CASE/etc/split-source"
+  printf 'bob\n%s\n' "$CASE/profiles.conf" >"$CASE/etc/split-source"
+  run_apply
+  assert_unchanged "the user is gone" "ERROR:  cannot read $CASE/profiles.conf: id: 'bob': no such user"
+  rm "${CASE:?}/etc/split-source"
   run_apply
   assert_unchanged "no split-source" "ERROR:  $CASE/etc/split-source is missing: run install.sh of the plugin again"
 }
@@ -1411,9 +1480,9 @@ test_arguments() {
     assert_unchanged "profile name '$profile'" "ERROR:  invalid profile '$profile'"
   done
   run_split -- "$SPLIT" apply
-  assert_unchanged "no profile" "ERROR:  usage: openfortivpn-split apply <profile>"
+  assert_unchanged "no profile" "ERROR:  usage: openfortivpn-split prepare|up|apply|refresh|down <profile>"
   run_split -- "$SPLIT" start work
-  assert_unchanged "unknown command" "ERROR:  usage: openfortivpn-split apply <profile>"
+  assert_unchanged "unknown command" "ERROR:  usage: openfortivpn-split prepare|up|apply|refresh|down <profile>"
   assert_eq "unknown command: nothing is called" "" "$(<"$CASE/calls")"
 
   run_split -- "$SPLIT" apply lab
@@ -1458,15 +1527,415 @@ SOCKETS
     <<<"$vpn"
 }
 
+# new_start_case <settings>: the unit is starting, the script has not run yet
+new_start_case() {
+  new_split_case "$1"
+  rm -r "${CASE:?}/run"
+  set_unit work activating "$RUN"
+}
+
+# new_up_case <settings>: prepare has run, the tunnel has just come up
+new_up_case() {
+  new_start_case "$1"
+  run_split -- "$SPLIT" prepare work
+}
+
+# add_profile <profile> <mode> <InvocationID in the state>: the state of another profile, as after its `up`
+add_profile() {
+  mkdir "$CASE/run/$1"
+  echo "$2 $3" >"$CASE/run/$1/mode"
+  [[ "$2" != managed ]] || echo 203.0.113.9 >"$CASE/run/$1/gateway"
+}
+OTHER_RUN=fedcba9876543210fedcba9876543210
+
+# run_prepare [VAR=value]...: sets OUT to stdout alone, ERRORS to stderr, MODE_FILE to the state file mode
+run_prepare() {
+  run_split "$@" -- bash -c '"$1" prepare work 2>"$CASE/errors"' split-test "$SPLIT"
+  ERRORS="$(<"$CASE/errors")"
+  MODE_FILE="$(cat "$CASE/run/work/mode" 2>/dev/null)"
+}
+
+test_prepare() {
+  local settings mode
+  # <settings> > <mode>
+  while IFS='>' read -r settings mode; do
+    new_start_case "${settings//;/$'\n'}"
+    run_prepare
+    assert_eq "prepare, '$settings'" "0 $mode|$mode $RUN|" "$STATUS $OUT|$MODE_FILE|$ERRORS"
+    assert_eq "prepare, '$settings': routes and DNS are not touched" "" "$CALLS"
+  done <<'CASES'
+>legacy
+route = 10.1.0.0/16>legacy
+split = true>managed
+split = true;route = corp.example.com>managed
+split = false>managed
+CASES
+  assert_eq "prepare: the state is readable for everyone, the lock only for root" "755 755 644 600" \
+    "$(cd "$CASE/run" && stat -c %a . work work/mode .lock | paste -sd' ')"
+
+  new_start_case ""
+  printf 'lab | vpn.example.com |\nsplit = true\n' >"$CASE/profiles.conf"
+  run_prepare
+  assert_eq "prepare: no section of the profile" "0 legacy|legacy $RUN|" "$STATUS $OUT|$MODE_FILE|$ERRORS"
+  rm "${CASE:?}/profiles.conf"
+  run_prepare
+  assert_eq "prepare: no profile file" "0 legacy|legacy $RUN|" "$STATUS $OUT|$MODE_FILE|$ERRORS"
+  run_prepare INVOCATION_ID=
+  assert_eq "prepare: legacy does not need the InvocationID" "0 legacy|" "$STATUS $OUT|$ERRORS"
+
+  # Errors stop the start: nothing on stdout, no state
+  set_list "split = true"
+  run_prepare INVOCATION_ID=
+  assert_eq "prepare: managed without the InvocationID" \
+    "1 ||ERROR:  INVOCATION_ID is not set: only systemd may start the VPN" "$STATUS $OUT|$MODE_FILE|$ERRORS"
+  for settings in "split = maybe" $'split = true\nroute = 10.0.0.1/8' "route = !"; do
+    set_list "$settings"
+    run_prepare
+    assert_eq "prepare, '${settings//$'\n'/;}': fails" "1 |" "$STATUS $OUT|$MODE_FILE"
+    assert_contains "prepare, '${settings//$'\n'/;}': the reason" "ERROR:  $CASE/profiles.conf:" "$ERRORS"
+  done
+  set_list $'split = true\nrout = x'
+  run_prepare
+  assert_eq "prepare: a warning is not part of the mode" "0 managed" "$STATUS $OUT"
+  assert_contains "prepare: a warning" "WARN:   $CASE/profiles.conf:5: 'rout = x' is ignored" "$ERRORS"
+  chmod 000 "$CASE/profiles.conf"
+  run_prepare
+  assert_eq "prepare: an unreadable file" \
+    "1 ||ERROR:  cannot read $CASE/profiles.conf: head: cannot open '$CASE/profiles.conf' for reading: Permission denied" \
+    "$STATUS $OUT|$MODE_FILE|$ERRORS"
+  rm -f "${CASE:?}/profiles.conf"
+  mkfifo "$CASE/profiles.conf"
+  run_split -- bash -c 'source "$1"; SOURCE_TIMEOUT=1; main prepare work' split-test "$SPLIT"
+  assert_eq "prepare: a FIFO" "1 ERROR:  cannot read $CASE/profiles.conf: no answer in 1 s" "$STATUS $OUT"
+
+  new_start_case "split = true"
+  sed -i 's/^work |/lock |/' "$CASE/profiles.conf"
+  run_split -- "$SPLIT" prepare lock
+  assert_eq "prepare: a profile may be called lock" "0 managed" "$STATUS $OUT"
+}
+
+test_prepare_cleans() {
+  local state
+  # What a killed run leaves: the state, and routes
+  for state in "legacy:" "managed:split = true"; do
+    new_split_case "${state#*:}"
+    echo "split true" >"$CASE/run/work/applied"
+    add_route "$GATEWAY via 192.0.2.1 dev wlan0 proto 213"
+    add_route "10.1.0.0/16 dev ppp0 proto 213 scope link"
+    add_route "198.51.100.0/24 dev ppp0 proto static scope link"
+    add_profile lab managed "$OTHER_RUN"
+    add_profile old legacy "$OTHER_RUN"
+    run_prepare
+    assert_eq "prepare, ${state%%:*}: a dead run is cleaned up, foreign routes stay" \
+      "0 ${state%%:*} $(with_routes "198.51.100.0/24 dev ppp0 proto static scope link")" "$STATUS $OUT $TABLE"
+    assert_eq "prepare, ${state%%:*}: only the new state is left" $'work\nwork/mode' \
+      "$(cd "$CASE/run" && printf '%s\n' ./* ./*/* | sed 's|^\./||')"
+  done
+
+  # <ActiveState> <InvocationID> of the other profile
+  for state in "active $OTHER_RUN" "activating $OTHER_RUN" "active $RUN" "inactive $OTHER_RUN" "failed $OTHER_RUN" \
+    "deactivating $OTHER_RUN"; do
+    new_start_case "split = true"
+    mkdir "$CASE/run"
+    add_profile lab managed "$OTHER_RUN"
+    set_unit lab "${state% *}" "${state#* }"
+    add_route "$GATEWAY via 192.0.2.1 dev wlan0 proto 213"
+    run_prepare
+    case "$state" in
+    "active $OTHER_RUN" | "activating $OTHER_RUN")
+      assert_eq "prepare: the other profile is ${state% *}: its state and the routes stay" \
+        "0 $(with_routes "$GATEWAY via 192.0.2.1 dev wlan0 proto 213") gateway mode" \
+        "$STATUS $TABLE $(cd "$CASE/run/lab" && echo *)"
+      ;;
+    *)
+      assert_eq "prepare: the other profile is ${state% *}, run ${state#* }: cleaned up" "0 $(with_routes) gone" \
+        "$STATUS $TABLE $([[ -e "$CASE/run/lab" ]] || echo gone)"
+      ;;
+    esac
+  done
+}
+
+test_up_legacy() {
+  local how
+  new_up_case ""
+  for how in FAIL_AT=0 FAIL_AT=1; do
+    run_split "$how" -- "$SPLIT" up work
+    assert_eq "up, legacy, $how: code 0" 0 "$STATUS"
+    assert_eq "up, legacy, $how: one command, as before" "resolvectl domain ppp0 ~." "$(<"$CASE/calls")"
+  done
+  assert_eq "up, legacy: the message of resolvectl is passed on" "injected failure" "$OUT"
+  assert_eq "up, legacy: the state" mode "$(ls "$CASE/run/work")"
+  rm -r "${CASE:?}/run"
+  run_split -- "$SPLIT" up work
+  assert_eq "up without prepare: as legacy" "0  resolvectl domain ppp0 ~." "$STATUS $OUT $(<"$CASE/calls")"
+}
+
+test_up() {
+  new_up_case "$LIST"
+  set_answer 10.0.0.53 corp.example.com 10.2.0.10 10.2.0.11
+  run_split -- "$SPLIT" up work
+  assert_applied "up, split" "$LIST_ROUTES
+$CORP_ROUTES" "$LIST_DNS" "$NO_ADDRESS_FILES"
+  assert_eq "up, split: the state" "applied gateway mode $GATEWAY split true" \
+    "$(cd "$CASE/run/work" && echo *) $(<"$CASE/run/work/gateway") $(head -n 1 <<<"$APPLIED")"
+  assert_eq "up, split: the filter and default-route first" \
+    $'sysctl -qw net.ipv4.conf.ppp0.rp_filter=2\nresolvectl -- default-route ppp0 no' "$(head -n 2 <<<"$CALLS")"
+  assert_eq "up, split: default-route is off before the first name is asked" "default-route=no" \
+    "$(grep -o 'default-route=.*' "$CASE/digs" | sort -u)"
+
+  new_up_case "split = false"
+  run_split -- "$SPLIT" up work
+  assert_applied "up, split = false" "$FULL_ROUTES" "yes ~."
+
+  new_up_case "$LIST"
+  set_list ""
+  run_split -- "$SPLIT" up work
+  assert_applied "up, the split line was removed during the login: a managed full tunnel" "$FULL_ROUTES" "yes ~."
+  assert_eq "up, the split line was removed during the login: still managed" "managed $RUN" "$(<"$CASE/run/work/mode")"
+  set_unit work active "$RUN"
+  run_split -- "$SPLIT" refresh work
+  assert_eq "up, the split line was removed during the login: refresh works" "0 " "$STATUS $OUT"
+
+  new_up_case "split = true"
+  run_split -- true
+  remember
+  set_list "split = maybe"
+  run_split -- "$SPLIT" up work
+  assert_unchanged "up, the file became invalid during the login" \
+    "ERROR:  $CASE/profiles.conf:4: invalid split 'maybe': expected true or false"
+  set_list "split = true"
+  run_split MAIN_PID=0 -- "$SPLIT" up work
+  assert_unchanged "up, openfortivpn is gone" "ERROR:  openfortivpn@work.service is not running"
+  run_split INVOCATION_ID="$OTHER_RUN" -- "$SPLIT" up work
+  assert_unchanged "up with the state of another run" "ERROR:  the state of the profile 'work' belongs to another run"
+}
+
+test_refresh() {
+  new_applied_case
+  rm "${CASE:?}/setprivs"
+  # An edit of the file that nobody applied, even an invalid one
+  set_list $'split = maybe\nroute = 10.7.0.0/16'
+  set_answer 10.0.0.53 corp.example.com 10.2.0.12
+  local before="$APPLIED"
+  run_split -- "$SPLIT" refresh work
+  assert_applied "refresh, a new address: added, the old ones stay" "$LIST_ROUTES
+$CORP_ROUTES
+10.2.0.12 dev ppp0 proto 213 scope link" "$LIST_DNS" "$NO_ADDRESS_FILES"
+  assert_eq "refresh, a new address: one route is added, the cache is not flushed" \
+    "ip -4 route add 10.2.0.12 dev ppp0 proto 213" "$CALLS"
+  assert_eq "refresh: the state keeps the applied list" "$before"$'\naddress corp.example.com 10.2.0.12' "$APPLIED"
+  assert_eq "refresh: the profile file is not read" "" "$(ls "$CASE/setprivs" 2>/dev/null)"
+
+  rm -r "${CASE:?}/dns.d"
+  remember
+  run_split -- "$SPLIT" refresh work
+  assert_eq "refresh, silent DNS: nothing changes" "0 $BEFORE " "$STATUS $TABLE|$DNS|$APPLIED $CALLS"
+  sed -i '/^10\.1\.0\.0\/16 /d' "$CASE/routes"
+  echo "$PUSHED" >"$CASE/domain"
+  run_split -- "$SPLIT" refresh work
+  assert_eq "refresh: a lost route and lost domains come back" "0 $BEFORE" "$STATUS $TABLE|$DNS|$APPLIED"
+  assert_contains "refresh: after a change of the domains the cache is flushed" "resolvectl flush-caches" "$CALLS"
+
+  # The full tunnel: the route to the gateway
+  new_split_case $'split = false\nroute = corp.example.com'
+  run_apply
+  sed -i "/^$GATEWAY /d" "$CASE/routes"
+  # The stub notes a loop after every change: the first change has to be the repair
+  run_split -- "$SPLIT" refresh work
+  assert_applied "refresh, full: the lost gateway route is back" "$FULL_ROUTES" "yes ~."
+  assert_eq "refresh, full: no names are asked" "" "$(<"$CASE/digs")"
+  sed -i 's/^default via 192\.0\.2\.1 /default via 192.0.2.77 /' "$CASE/routes"
+  run_split -- "$SPLIT" refresh work
+  assert_contains "refresh, full: the gateway route follows the physical gateway" \
+    "$GATEWAY via 192.0.2.77 dev wlan0 proto 213" "$STATUS $TABLE"
+  sed -i '/^default/d' "$CASE/routes"
+  run_split -- true
+  remember
+  run_split -- "$SPLIT" refresh work
+  assert_unchanged "refresh, full: no physical default route" \
+    "ERROR:  no default route outside ppp0: the VPN gateway would be unreachable"
+
+  new_up_case ""
+  run_split -- "$SPLIT" refresh work
+  assert_eq "refresh, legacy: nothing happens" "0  " "$STATUS $OUT $(<"$CASE/calls")"
+}
+
+test_down() {
+  local settings name rest
+  for settings in "$LIST" "split = false"; do
+    name="down, '${settings%%$'\n'*}'"
+    new_split_case "$settings"
+    run_apply
+    run_split -- "$SPLIT" down work
+    assert_eq "$name: the routes and the state are gone" "0  $(with_routes) " \
+      "$STATUS $OUT $TABLE $(ls "$CASE/run")"
+    assert_eq "$name: the tunnel never carries its own packets" "" "$(<"$CASE/loops")"
+    run_split -- "$SPLIT" down work
+    assert_eq "$name: again" "0  $(with_routes)" "$STATUS $OUT $TABLE"
+    assert_eq "$name: again: nothing is changed" "" "$CALLS"
+  done
+  rm -r "${CASE:?}/run"
+  run_split -- "$SPLIT" down work
+  assert_eq "down without any state" "0  $(with_routes)" "$STATUS $OUT $TABLE"
+
+  # ppp0 has taken its routes along
+  new_split_case "split = false"
+  run_apply
+  sed -i '/ dev ppp0 /d' "$CASE/routes"
+  rest="$(grep -v " proto 213" "$CASE/routes")"
+  run_split -- "$SPLIT" down work
+  assert_eq "down after ppp0: the gateway route goes" "0 $rest" "$STATUS $TABLE"
+
+  new_applied_case
+  run_split DIE_AT=2 -- "$SPLIT" down work
+  assert_eq "down, a route is gone before its turn" "0 $(with_routes)" "$STATUS $TABLE"
+  new_split_case "split = false"
+  run_apply
+  run_split FAIL_AT=2 -- "$SPLIT" down work
+  assert_eq "down, a route cannot be removed" "1 ERROR:  cannot remove the routes 0.0.0.0/1" "$STATUS $OUT"
+  run_split -- "$SPLIT" down work
+  assert_eq "down, a route cannot be removed: the next down removes it" "0 $(with_routes)" "$STATUS $TABLE"
+
+  # Another profile
+  new_applied_case
+  add_profile lab managed "$OTHER_RUN"
+  set_unit lab active "$OTHER_RUN"
+  rest="$TABLE"
+  run_split -- "$SPLIT" down work
+  assert_eq "down, the routes belong to another active profile: only the own state goes" "0 $rest lab" \
+    "$STATUS $TABLE $(ls "$CASE/run")"
+  new_applied_case
+  add_profile lab managed "$OTHER_RUN"
+  rm "${CASE:?}/run/lab/gateway"
+  set_unit lab activating "$OTHER_RUN"
+  run_split -- "$SPLIT" down work
+  assert_eq "down, another profile waits for its login: the routes go, its state stays" "0 $(with_routes) lab" \
+    "$STATUS $TABLE $(ls "$CASE/run")"
+
+  new_up_case ""
+  run_split BUS_DOWN=1 -- "$SPLIT" down work
+  assert_eq "down, legacy: only the state goes" "0  " "$STATUS $OUT $(<"$CASE/calls")$(ls "$CASE/run")"
+}
+
+# The state belongs to one run of the unit
+test_other_run() {
+  local command state name
+  for command in apply refresh; do
+    for state in "active $OTHER_RUN" "inactive " "failed $RUN" "deactivating $RUN"; do
+      name="$command, the unit is ${state% *}, run ${state#* }"
+      new_applied_case
+      set_unit work "${state% *}" "${state#* }"
+      remember
+      set_list "split = false"
+      run_split -- "$SPLIT" "$command" work
+      assert_unchanged "$name" "ERROR:  the profile 'work' is not connected in the managed mode"
+      assert_eq "$name: nothing is called" "" "$(<"$CASE/calls")"
+    done
+    rm -r "${CASE:?}/run/work"
+    run_split -- "$SPLIT" "$command" work
+    assert_eq "$command without a state" "1 ERROR:  the profile 'work' is not connected in the managed mode" "$STATUS $OUT"
+  done
+  new_applied_case
+  remember
+  run_split BUS_DOWN=1 -- "$SPLIT" apply work
+  assert_unchanged "apply, systemd does not answer" "ERROR:  cannot read the state of openfortivpn@work.service"
+  rm "${CASE:?}/run/work/applied"
+  run_split -- "$SPLIT" refresh work
+  assert_eq "refresh, nothing is applied" "1 ERROR:  nothing is applied to the tunnel of the profile 'work'" "$STATUS $OUT"
+  new_up_case ""
+  run_split -- "$SPLIT" apply work
+  assert_eq "apply, legacy" "1 ERROR:  the profile 'work' is not connected in the managed mode" "$STATUS $OUT"
+}
+
+# hold_lock <seconds>: another command that holds the lock, release_lock ends it early
+hold_lock() {
+  local fd
+  exec {fd}>>"$CASE/run/.lock"
+  flock "$fd"
+  sleep "$1" &
+  HOLDER=$!
+  exec {fd}>&-
+}
+release_lock() {
+  kill "$HOLDER" 2>/dev/null
+  wait "$HOLDER" 2>/dev/null
+}
+
+test_lock() {
+  local command started busy="another change of the routes is still running"
+  for command in prepare up apply refresh; do
+    new_applied_case
+    set_list "split = false"
+    remember
+    hold_lock 30
+    run_split -- bash -c 'source "$1"; LOCK_TIMEOUT=0.3; main "$2" work' split-test "$SPLIT" "$command"
+    release_lock
+    assert_unchanged "$command, the lock is busy" "ERROR:  $busy"
+    assert_eq "$command, the lock is busy: nothing is called" "" "$(<"$CASE/calls")"
+  done
+
+  # The file is read after the wait
+  new_applied_case
+  set_list $'split = true\nroute = 10.7.0.0/16'
+  hold_lock 1
+  { sleep 0.5; set_list "split = false"; } &
+  run_apply
+  wait
+  assert_applied "apply waits for the lock and then reads the file" "$FULL_ROUTES" "yes ~."
+
+  new_applied_case
+  hold_lock 30
+  run_split -- bash -c 'source "$1"; LOCK_TIMEOUT=0.3; main down work' split-test "$SPLIT"
+  release_lock
+  assert_eq "down, the lock is busy: cleans up without it" \
+    "0 WARN:   $busy: cleaning up without waiting for it $(with_routes)" "$STATUS $OUT $TABLE"
+
+  # systemd sends SIGTERM to the script and to flock
+  new_applied_case
+  hold_lock 30
+  {
+    sleep 0.5
+    kill -TERM "$(<"$CASE/pid")" "$(pgrep -P "$(<"$CASE/pid")" -x flock)"
+  } &
+  started="$EPOCHREALTIME"
+  run_split -- "$SPLIT" down work
+  release_lock
+  assert_eq "down, SIGTERM while it waits: cleans up at once" "0 $(with_routes) 1" \
+    "$STATUS $TABLE $((${EPOCHREALTIME/./} - ${started/./} < 5000000))"
+
+  # Legacy takes no lock after prepare
+  new_up_case ""
+  hold_lock 30
+  for command in up refresh down; do
+    run_split -- bash -c 'source "$1"; LOCK_TIMEOUT=0; main "$2" work' split-test "$SPLIT" "$command"
+    assert_eq "$command, legacy, the lock is busy" "0 " "$STATUS $OUT"
+  done
+  release_lock
+
+  # dig goes on for a second after the script has ended
+  new_split_case $'split = true\nroute = corp.example.com'
+  run_split DIG_TERM=1 -- bash -c '
+    bash -c '\''echo "$$" >"$CASE/pid"; exec "$1" apply work'\'' split-test "$1"
+    flock -n "$CASE/run/.lock" bash -c "echo free"' split-test "$SPLIT"
+  assert_eq "a child that outlives the script does not keep the lock" $'0 ERROR:  stopped by a signal\nfree' "$STATUS $OUT"
+}
+
+test_no_leaks() {
+  assert_eq "no program got the descriptor of the lock" "" "$(sort -u "$TMP/leaks" 2>/dev/null)"
+  new_split_case ""
+  run_split -- bash -c 'exec 9>"$CASE/run/.lock"; ip -4 route show >/dev/null'
+  assert_eq "the stubs notice the descriptor of the lock" "ip -4 route show" "$(cat "$TMP/leaks" 2>/dev/null)"
+}
+
 # Without this a missing stub would reach the real command
 test_stubs() {
   local cmd
   new_split_case ""
-  for cmd in ip resolvectl dig ss sysctl systemctl runuser pgrep; do
+  for cmd in ip resolvectl dig ss sysctl systemctl id setpriv pgrep; do
     run_split -- bash -c 'command -v "$1"' split-test "$cmd"
     assert_eq "$cmd resolves to its stub" "$STUBS/$cmd" "$OUT"
   done
-  run_split -- bash -c 'command -v sudo resolvconf nft pkexec curl'
+  run_split -- bash -c 'command -v sudo resolvconf nft pkexec curl runuser'
   assert_eq "the other commands of the system are out of reach" "1 " "$STATUS $OUT"
 }
 
@@ -1511,6 +1980,15 @@ test_too_many_routes
 test_source_file
 test_arguments
 test_find_gateway
+test_prepare
+test_prepare_cleans
+test_up_legacy
+test_up
+test_refresh
+test_down
+test_other_run
+test_lock
+test_no_leaks
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 ((failed == 0))
