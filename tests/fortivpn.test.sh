@@ -1773,6 +1773,745 @@ test_wrapper_mode() {
 }
 
 # ────────────────────────────────────────────────────────────────────────────────
+#  Split tunnel list
+# ────────────────────────────────────────────────────────────────────────────────
+
+# The programs of /usr/bin fortivpn and the root script may really run in these tests
+CLI_PROGRAMS=(awk basename bash cat cmp cp date dirname flock grep head id jq mkdir mktemp mv paste realpath rm sleep sort
+  sync tail timeout)
+# One profile without a split line, one with it
+CLI_PROFILES=$'# my profiles\nwork | vpn.example.com |\n\nlab | 192.0.2.1 |\nsplit = true\nroute = corp.example.com\nroute = 10.0.0.0/16'
+
+# cli_setup [profile file]: a temporary machine on which install.sh of script_setup has run, for `fortivpn` started
+# through the link in ~/.local/bin. The paths in /etc, /usr and /run are those of the machine. As in script_setup, a
+# command without a stub fails the test, so the real systemctl is out of reach.
+# The stub of systemctl knows one tunnel, see tunnel, and runs openfortivpn-split@<profile>.service with the functions
+# of the installed root script: it reads the profile file, writes the state and reports errors as the real one does,
+# only the routes are missing. The file on-apply is executed before that: `fail <reason>` in it fails the unit
+cli_setup() {
+  script_setup "" "${1-$CLI_PROFILES}"
+  sed -i -E "2,\$s#(^|[^[:alnum:]_.~}/-])/(etc|usr|run)/#\1$SYSTEM/\2/#g" "$PLUGIN/bin/fortivpn"
+  script_run install.sh
+  ((STATUS == 0)) || fail "install.sh for the tests of the list" "$OUT"
+  CONFIG="$SCRIPT_HOME/.config/openfortivpn-profiles.conf"
+  STATE="$SYSTEM/run/openfortivpn-split"
+  STUB_ENV=()
+  mkdir "$SCRIPT_DIR/cli"
+  : >"$SCRIPT_DIR/unit"
+  link_programs "$SCRIPT_DIR/cli" "${CLI_PROGRAMS[@]}"
+  # shellcheck disable=SC2016 # expanded by the stub
+  write_stub "$SCRIPT_DIR/cli/setpriv" <<<'while [[ "$1" != -- ]]; do shift; done; shift; exec "$@"'
+  write_stub "$SCRIPT_DIR/cli/ip" <<<"printf '%s' '[{\"addr_info\":[{\"local\":\"192.0.2.99\"}]}]'"
+  # shellcheck disable=SC2016 # expanded by the stub
+  write_stub "$SCRIPT_DIR/cli/journalctl" <<<'id="${*: -1}"; cat "$SCRIPT_DIR/journal.${id#*=}" 2>/dev/null'
+  write_stub "$SCRIPT_DIR/cli/systemctl" <<'STUB'
+refuse() {
+  printf '%s\n' "systemctl $*" >>"$SCRIPT_DIR/refused"
+  exit 97
+}
+[[ "$1" != --no-ask-password ]] || shift
+profile="" state=""
+read -r profile state <"$SCRIPT_DIR/unit"
+unit="${*: -1}"
+case "$1" in
+list-units)
+  [[ -z "$profile" ]] || echo "openfortivpn@$profile.service loaded $state running VPN"
+  ;;
+show)
+  case "$unit $3" in
+  "openfortivpn@$profile.service ActiveState") echo "$state" ;;
+  "openfortivpn@$profile.service InvocationID") echo run-1 ;;
+  "openfortivpn@$profile.service ActiveEnterTimestamp") echo @1700000000 ;;
+  openfortivpn-split@*" InvocationID") cat "$SCRIPT_DIR/apply-run" 2>/dev/null ;;
+  openfortivpn-split@*" Result") echo "${RESULT:-exit-code}" ;;
+  *" ActiveState") echo inactive ;;
+  *" InvocationID" | *" Result") echo ;;
+  *) refuse "$@" ;;
+  esac
+  ;;
+start)
+  echo "start $unit" >>"$SCRIPT_DIR/log"
+  [[ "$unit" == openfortivpn-split@*.service && $# == 2 ]] || refuse "$@"
+  if [[ -n "${START_ERROR:-}" ]]; then
+    printf '%s\n' "$START_ERROR" >&2
+    exit 1
+  fi
+  echo "apply-$$" >"$SCRIPT_DIR/apply-run"
+  (
+    export OPENFORTIVPN_RUN_DIR="$SYSTEM/run/openfortivpn-split" OPENFORTIVPN_ETC_DIR="$SYSTEM/etc/openfortivpn"
+    export OPENFORTIVPN_PROFILES_LIB="$SYSTEM/usr/local/lib/openfortivpn-profiles.sh"
+    source "$SYSTEM/usr/local/lib/openfortivpn-split"
+    [[ ! -e "$SCRIPT_DIR/on-apply" ]] || source "$SCRIPT_DIR/on-apply"
+    name="${unit#*@}" name="${name%.service}"
+    use_profile "$name"
+    STATE_DIR="$RUN_DIR/$name"
+    for value in "${LIST[@]}"; do
+      check_route "$value"
+      [[ "$ROUTE_KIND" != name ]] || NAMES+=("$value") ADDRESSES[$value]="192.0.2.30 192.0.2.4"
+    done
+    write_applied
+  ) 2>"$SCRIPT_DIR/journal.apply-$$" 9>/dev/null || {
+    echo "Job for $unit failed because the control process exited with error code." >&2
+    echo "See \"systemctl status $unit\" and \"journalctl -xeu $unit\" for details." >&2
+    exit 1
+  }
+  ;;
+*) refuse "$@" ;;
+esac
+STUB
+}
+
+# tunnel <profile> <ActiveState> [mode] [lines of applied]: the state of the VPN. mode is the line of the file mode,
+# the run of the unit is run-1
+tunnel() {
+  echo "$1 $2" >"$SCRIPT_DIR/unit"
+  rm -rf "${STATE:?}"/*/
+  [[ -n "${3:-}" ]] || return 0
+  mkdir -p "$STATE/$1"
+  echo "$3" >"$STATE/$1/mode"
+  [[ -n "${4:-}" ]] || return 0
+  echo 198.51.100.1 >"$STATE/$1/gateway"
+  printf '%s\n' "$4" >"$STATE/$1/applied"
+}
+
+# What is applied when the profile lab of CLI_PROFILES is connected
+APPLIED=$'split true\nroute corp.example.com\nroute 10.0.0.0/16\naddress corp.example.com 192.0.2.30\naddress corp.example.com 192.0.2.4'
+tunnel_lab() { tunnel lab active "managed run-1" "$APPLIED"; }
+
+# cli <argument>...: runs fortivpn. Sets OUT, ERR, STATUS, LOG (the units it started) and FILE, the profile file after
+# that. The paths are those of a real machine: without the prefix of the temporary one
+cli() {
+  : >"$SCRIPT_DIR/log"
+  cli_exec "$@" >"$SCRIPT_DIR/out" 2>"$SCRIPT_DIR/err"
+  STATUS=$?
+  cli_results
+}
+
+CLI_PREFIX=()
+cli_exec() {
+  # shellcheck disable=SC2016 # expanded by the script
+  "${CLI_PREFIX[@]}" env -i --default-signal=INT,TERM,HUP HOME="$SCRIPT_HOME" XDG_CONFIG_HOME="$SCRIPT_HOME/.config" \
+    PATH="$SCRIPT_DIR/cli" TMPDIR="$SCRIPT_DIR/tmp" SCRIPT_DIR="$SCRIPT_DIR" SYSTEM="$SYSTEM" \
+    'BASH_FUNC_command_not_found_handle%%=() { printf "%s\n" "no stub: $*" >>"$SCRIPT_DIR/refused"; return 127; }' \
+    "${STUB_ENV[@]}" /usr/bin/bash "$SCRIPT_HOME/.local/bin/fortivpn" "$@" </dev/null
+}
+
+cli_results() {
+  OUT="$(<"$SCRIPT_DIR/out")" ERR="$(<"$SCRIPT_DIR/err")" LOG="$(<"$SCRIPT_DIR/log")" FILE=""
+  [[ -p "$CONFIG" ]] || FILE="$(cat "$CONFIG" 2>&1)"
+  OUT="${OUT//"$SYSTEM"/}" ERR="${ERR//"$SYSTEM"/}"
+  OUT="${OUT//"$SCRIPT_HOME"/\~}" ERR="${ERR//"$SCRIPT_HOME"/\~}"
+  [[ ! -e "$SCRIPT_DIR/refused" ]] || {
+    fail "fortivpn runs only commands the test knows" "$(<"$SCRIPT_DIR/refused")"
+    rm -f "$SCRIPT_DIR/refused"
+  }
+}
+
+# assert_refused <name> <reason>: the last cli failed with this one line and changed and started nothing
+assert_refused() {
+  assert_eq "$1: exits 1 with one reason" "1 Error: $2" "$STATUS $ERR"
+  assert_eq "$1: prints no result, starts no unit" "|" "$OUT|$LOG"
+  assert_eq "$1: the file is unchanged" "$CLI_PROFILES" "$FILE"
+}
+
+APPLY_LAB="start openfortivpn-split@lab.service"
+
+test_routes_profile() {
+  cli_setup
+  cli routes list
+  assert_refused "routes list with two profiles, none connected" "Several profiles, name one: lab work"
+  cli routes add --profile other 10.1.0.0/16
+  assert_refused "routes add to an unknown profile" "Unknown profile 'other'. Available: lab work"
+  cli routes add --profile "" 10.1.0.0/16
+  assert_refused "an empty --profile does not mean the default one" "Unknown profile ''. Available: lab work"
+  cli routes list --profile
+  assert_refused "--profile without a name" "--profile needs a profile"
+
+  tunnel work active
+  cli routes list --json
+  assert_eq "without --profile: the connected profile" work "$(jq -r .profile <<<"$OUT")"
+  tunnel lab activating
+  cli routes list --json
+  assert_eq "without --profile: the profile that connects" lab "$(jq -r .profile <<<"$OUT")"
+  cli routes list --profile work --json
+  assert_eq "--profile wins over the connected one" work "$(jq -r .profile <<<"$OUT")"
+  tunnel lab failed
+  cli routes list
+  assert_refused "a failed profile is not the connected one" "Several profiles, name one: lab work"
+
+  cli_setup 'only | vpn.example.com |'
+  cli routes list --json
+  assert_eq "without --profile: the only profile" only "$(jq -r .profile <<<"$OUT")"
+
+  # shellcheck disable=SC2016 # expanded by the case
+  run_case '
+    PROFILE_DIR="$CASE_DIR"; touch "$CASE_DIR/lab.conf" "$CASE_DIR/work.conf"
+    INTERACTIVE=1; has_gum() { true; }; current_instance() { :; }
+    gum() { printf "gum %s\n" "$*" >>"$CASE_DIR/calls"; echo work; }
+    parse_args --; select_profile; echo "$PROFILE"'
+  assert_eq "on a terminal: the user chooses" "work gum choose --header Select profile lab work" "$OUT $CALLS"
+}
+
+test_routes_arguments() {
+  local -a args
+  local line reason name
+  cli_setup
+  while IFS='|' read -r line reason; do
+    read -ra args <<<"$line"
+    name="fortivpn $line"
+    cli "${args[@]}"
+    assert_refused "$name" "$reason"
+  done <<'END'
+routes|Usage: fortivpn routes list|add|remove|apply, see fortivpn --help
+routes show|Usage: fortivpn routes list|add|remove|apply, see fortivpn --help
+routes add --profile lab|Usage: fortivpn routes add [--profile <profile>] <name, IPv4 address, subnet or URL>
+routes add --profile lab a.example.com b.example.com|Usage: fortivpn routes add [--profile <profile>] <name, IPv4 address, subnet or URL>
+routes remove --profile lab|Usage: fortivpn routes remove [--profile <profile>] <value>
+routes list lab|Usage: fortivpn routes list [--profile <profile>] [--json]
+routes apply lab|Usage: fortivpn routes apply [--profile <profile>]
+routes add --profile lab --force a.example.com|Unknown option '--force'
+routes add --profile lab --json a.example.com|Unknown option '--json'
+split|Usage: fortivpn split on|off [--profile <profile>]
+split --profile lab|Usage: fortivpn split on|off [--profile <profile>]
+split true --profile lab|Usage: fortivpn split on|off [--profile <profile>]
+split on off --profile lab|Usage: fortivpn split on|off [--profile <profile>]
+END
+
+  # The panel passes what the user typed after --
+  cli routes add --profile lab -- --profile
+  assert_contains "a value after -- is not an option" "invalid route '--profile'" "$ERR"
+  assert_eq "a value after -- is not an option: exits 1, the file is unchanged" "1 $CLI_PROFILES" "$STATUS $FILE"
+  cli routes add -- 10.1.0.0/16 --profile lab
+  assert_refused "nothing after -- is an option" \
+    "Usage: fortivpn routes add [--profile <profile>] <name, IPv4 address, subnet or URL>"
+}
+
+test_routes_list() {
+  local empty='"routes":[]}'
+  local disconnected='{"value":"corp.example.com","kind":"name","addresses":[]},{"value":"10.0.0.0/16","kind":"subnet","addresses":[]}]}'
+  local connected='{"value":"corp.example.com","kind":"name","addresses":["192.0.2.4","192.0.2.30"]},{"value":"10.0.0.0/16","kind":"subnet","addresses":[]}]}'
+  cli_setup
+
+  cli routes list --profile lab --json
+  assert_eq "list, disconnected: the list without addresses, nothing pending" \
+    '0 {"profile":"lab","split":true,"pending":"","routes":['"$disconnected" "$STATUS $OUT$ERR"
+  cli routes list --profile work --json
+  assert_eq "list, no split line" '0 {"profile":"work","split":false,"pending":"",'"$empty" "$STATUS $OUT$ERR"
+  cli routes list --profile lab
+  assert_eq "list as text" $'0 lab: split tunnel on\n  corp.example.com\n  10.0.0.0/16' "$STATUS $OUT$ERR"
+  cli routes list --profile work
+  assert_eq "an empty list as text" $'0 work: split tunnel off\n  The list is empty' "$STATUS $OUT$ERR"
+
+  tunnel_lab
+  cli routes list --json
+  assert_eq "list, connected: the addresses in order" \
+    '0 {"profile":"lab","split":true,"pending":"","routes":['"$connected" "$STATUS $OUT$ERR"
+  cli routes list
+  assert_eq "list as text, connected" \
+    $'0 lab: split tunnel on\n  corp.example.com  192.0.2.4 192.0.2.30\n  10.0.0.0/16' "$STATUS $OUT$ERR"
+  assert_eq "list starts no unit" "" "$LOG"
+  cli routes list --profile work --json
+  assert_eq "list of another profile while one is connected" \
+    '{"profile":"work","split":false,"pending":"",'"$empty" "$OUT"
+
+  # All kinds, a repeated line and a file edited by hand
+  printf '%s\n' "$CLI_PROFILES" 'route = 192.0.2.10' 'route = 10.0.0.0/16' 'rout = 10.2.0.0/16' >"$CONFIG"
+  cli routes list --json
+  assert_eq "an edited file: pending apply, a repeated line is shown once" \
+    'apply corp.example.com:name 10.0.0.0/16:subnet 192.0.2.10:address' \
+    "$(jq -r '.pending + " " + ([.routes[] | .value + ":" + .kind] | join(" "))' <<<"$OUT")"
+  assert_eq "an unknown line is a warning with its place" \
+    "0 Warning: ~/.config/openfortivpn-profiles.conf:10: 'rout = 10.2.0.0/16' is ignored: expected split = … or route = …" \
+    "$STATUS $ERR"
+  cli routes list
+  assert_contains "an edited file as text: says how to apply it" "fortivpn routes apply --profile lab" "$OUT"
+
+  printf '%s\n' "$CLI_PROFILES" 'route = 10.0.0.1/16' >"$CONFIG"
+  cli routes list --json
+  assert_eq "an invalid line: its place and the reason" "1  Error: ~/.config/openfortivpn-profiles.conf:8: invalid \
+route '10.0.0.1/16': host bits are set, the subnet is 10.0.0.0/16" "$STATUS $OUT $ERR"
+  chmod 000 "$CONFIG"
+  cli routes list --json
+  assert_eq "a file without access" "1  Error: ~/.config/openfortivpn-profiles.conf cannot be read" "$STATUS $OUT $ERR"
+  rm -f "$CONFIG"
+  mkfifo "$CONFIG"
+  cli routes list --json
+  assert_eq "a FIFO in place of the file" 1 "$STATUS"
+  rm -f "$CONFIG"
+
+  # The root script takes a missing file and a missing profile for a full tunnel
+  cli routes list --json
+  assert_eq "no profile file, the tunnel still has its list" \
+    '{"profile":"lab","split":false,"pending":"apply",'"$empty" "$OUT"
+  tunnel "" ""
+  cli routes list --profile work --json
+  assert_eq "no profile file, disconnected" '{"profile":"work","split":false,"pending":"",'"$empty" "$OUT"
+}
+
+# pending_is <name> <expected> [profile]
+pending_is() {
+  cli routes list --profile "${3:-lab}" --json
+  assert_eq "pending, $1" "0 $2" "$STATUS $(jq -r .pending <<<"$OUT")"
+}
+
+test_routes_pending() {
+  cli_setup
+  tunnel lab active
+  pending_is "connected before the update of the plugin" reconnect
+  tunnel lab active "legacy run-1"
+  pending_is "connected without a split line, the file has one" reconnect
+  tunnel work active "legacy run-1"
+  pending_is "connected without a split line, the file has none either" "" work
+  tunnel lab active "managed run-0" "$APPLIED"
+  pending_is "the state belongs to another run" reconnect
+  tunnel lab active "managed run-1" "${APPLIED/true/false}"
+  pending_is "split differs" apply
+  tunnel lab active "managed run-1" "${APPLIED/10.0.0.0\/16/10.1.0.0/16}"
+  pending_is "a route differs" apply
+  tunnel work active "managed run-1" "split false"
+  pending_is "the split line was removed: the full tunnel goes on" "" work
+  tunnel lab activating "managed run-1"
+  pending_is "connecting, the file is read later" ""
+  tunnel lab activating "legacy run-1"
+  pending_is "connecting without a split line, the file has one now" reconnect
+  # up has read the file and is still at work
+  tunnel lab activating "managed run-1"
+  echo 198.51.100.1 >"$STATE/lab/gateway"
+  pending_is "the tunnel is coming up" ""
+}
+
+# The line the tests add, after the list of lab
+ADDED="$CLI_PROFILES"$'\nroute = 10.1.0.0/16'
+
+test_routes_change() {
+  local before
+  cli_setup
+  cli routes add --profile lab 10.1.0.0/16
+  assert_eq "add, disconnected: exits 0, starts nothing" "0  " "$STATUS $ERR $LOG"
+  assert_eq "add: the line goes to the profile, the rest of the file stays" "$ADDED" "$FILE"
+  assert_eq "add, disconnected: says when it takes effect" \
+    $'Added 10.1.0.0/16 to lab\nIt takes effect when lab connects' "$OUT"
+
+  before="$(stat -c '%i %y' "$CONFIG")"
+  cli routes add --profile lab 10.1.0.0/16
+  assert_eq "add again: exits 0 and says so" "0 10.1.0.0/16 is already in the list of lab" "$STATUS ${OUT%%$'\n'*}$ERR"
+  assert_eq "add again: the file is not written" "$before" "$(stat -c '%i %y' "$CONFIG")"
+
+  cli routes remove --profile lab 10.1.0.0/16
+  assert_eq "remove: exits 0, the line is gone" "0 $CLI_PROFILES" "$STATUS $FILE"
+  assert_contains "remove: says so" "Removed 10.1.0.0/16 from lab" "$OUT"
+  cli routes remove --profile lab 10.1.0.0/16
+  assert_refused "remove what is not there" "'10.1.0.0/16' is not in the routes of the profile 'lab'"
+
+  tunnel lab activating "managed run-1"
+  cli routes add 10.1.0.0/16
+  assert_eq "add while connecting: saved, not applied" "0  It takes effect when lab connects" \
+    "$STATUS $LOG ${OUT##*$'\n'}"
+  assert_eq "add while connecting: the file" "$ADDED" "$FILE"
+
+  cli_setup
+  tunnel lab active "legacy run-1"
+  cli routes add 10.1.0.0/16
+  assert_eq "add to a tunnel without the split mode: saved, not applied" "0 $ADDED" "$STATUS $LOG$FILE"
+  assert_eq "add to a tunnel without the split mode: asks for a reconnect" "Added 10.1.0.0/16 to lab
+Not used by the current connection, reconnect: fortivpn down && fortivpn up lab" "$OUT"
+
+  cli_setup
+  tunnel_lab
+  cli routes add 10.1.0.0/16
+  assert_eq "add to a connected split tunnel: applied" "0 $APPLY_LAB" "$STATUS $LOG$ERR"
+  assert_eq "add to a connected split tunnel: says so" $'Added 10.1.0.0/16 to lab\nApplied to the tunnel' "$OUT"
+  assert_contains "add to a connected split tunnel: the root script got the new list" $'\nroute 10.1.0.0/16\n' \
+    "$(<"$STATE/lab/applied")"
+  pending_is "after the change" ""
+  cli routes remove corp.example.com
+  assert_eq "remove from a connected split tunnel: applied" "0 $APPLY_LAB" "$STATUS $LOG$ERR"
+  assert_not_contains "remove from a connected split tunnel: the new list" corp.example.com "$(<"$STATE/lab/applied")"
+
+  # up has read the file already: without a start of the unit the change would be missed
+  cli_setup
+  tunnel lab activating "managed run-1"
+  echo 198.51.100.1 >"$STATE/lab/gateway"
+  cli routes add 10.1.0.0/16
+  assert_eq "add while the tunnel is coming up: applied after it" "0 $APPLY_LAB" "$STATUS $LOG$ERR"
+
+  # A change of a profile that is not connected does not touch the tunnel of another one
+  tunnel_lab
+  cli routes add --profile work 10.1.0.0/16
+  assert_eq "add to another profile: exits 0, starts nothing" "0 " "$STATUS $LOG$ERR"
+  assert_eq "add to a profile without split: says that the list is not used" "Added 10.1.0.0/16 to work
+The split tunnel of work is off, the list is not used. Turn it on: fortivpn split on --profile work" "$OUT"
+}
+
+test_routes_values() {
+  local value expected kelvin=$'K'
+  cli_setup
+  while read -r value expected; do
+    printf '%s\n' "$CLI_PROFILES" >"$CONFIG"
+    cli routes add --profile lab "$value"
+    assert_eq "add $value" "0 route = $expected" "$STATUS $(tail -n 1 <<<"$FILE")"
+    cli routes remove --profile lab "$value"
+    assert_eq "remove $value" "0 $CLI_PROFILES" "$STATUS $FILE"
+  done <<'END'
+Git.Example.COM git.example.com
+192.0.2.10 192.0.2.10
+https://git.example.com git.example.com
+HTTPS://Git.Example.com:8443/a/b?c=d#e git.example.com
+https://user:secret@git.example.com/?next=https://x@other.example.com git.example.com
+https://git.example.com\@other.example.com/ git.example.com
+http://192.0.2.10:8080/ 192.0.2.10
+ssh://git@git.example.com:22/repo git.example.com
+END
+
+  while read -r value expected; do
+    cli routes add --profile lab "$value"
+    assert_eq "add $value: exits 1, the file is unchanged" "1 $CLI_PROFILES" "$STATUS $FILE"
+    assert_contains "add $value: says why" "$expected" "$ERR"
+    assert_not_contains "add $value: does not print a password or parameters" secret "$ERR"
+  done <<'END'
+10.0.0.1/16 host bits are set, the subnet is 10.0.0.0/16
+127.0.0.1 overlaps the reserved range 127.0.0.0/8
+*.example.com invalid route '*.example.com'
+intranet invalid route 'intranet'
+https://user:secret@intranet/?token=secret invalid route 'intranet'
+https://user:secret@[2001:db8::1]:443/ IPv6 is not supported
+2001:db8::1 invalid route '2001:db8::1'
+https:// invalid route ''
+10.0.0.0/a[$(touch${IFS}/tmp/x)] invalid route '10.0.0.0/a[$(touch${ifs}/tmp/x)]'
+END
+
+  STUB_ENV=(LC_ALL="$UTF8_LOCALE")
+  cli routes add --profile lab "wor${kelvin}.example.com"
+  assert_eq "a letter that becomes ASCII in lower case is not accepted" "1 $CLI_PROFILES" "$STATUS $FILE"
+}
+
+test_split_command() {
+  local off="${CLI_PROFILES/split = true/split = false}"
+  cli_setup
+  cli split on --profile work
+  assert_eq "split on: exits 0, starts nothing" "0 " "$STATUS $LOG$ERR"
+  assert_eq "split on: adds the line" "${CLI_PROFILES/|$'\n\n'/|$'\nsplit = true\n\n'}" "$FILE"
+  assert_eq "split on: says so" $'The split tunnel of work is on\nIt takes effect when work connects' "$OUT"
+  cli split on --profile work
+  assert_eq "split on again" "0 The split tunnel of work is already on" "$STATUS ${OUT%%$'\n'*}"
+
+  cli_setup
+  tunnel work active "legacy run-1"
+  cli split on
+  assert_eq "split on for a tunnel without the split mode: exits 0, starts nothing" "0 " "$STATUS $LOG$ERR"
+  assert_contains "split on for a tunnel without the split mode: asks for a reconnect" \
+    "reconnect: fortivpn down && fortivpn up work" "$OUT"
+
+  # The mode of the run is fixed before the login
+  tunnel work activating "legacy run-1"
+  cli split off
+  assert_contains "split during a login without the split mode: asks for a reconnect" \
+    "reconnect: fortivpn down && fortivpn up work" "$OUT"
+
+  tunnel_lab
+  cli split --profile lab off
+  assert_eq "split off for a connected split tunnel: applied" "0 $APPLY_LAB" "$STATUS $LOG$ERR"
+  assert_eq "split off: says so" $'The split tunnel of lab is off\nApplied to the tunnel' "$OUT"
+  assert_eq "split off: the root script got it" "split false" "$(head -n 1 "$STATE/lab/applied")"
+  assert_contains "split off: changes the line" "${off#*$'\n\n'}" "$FILE"
+}
+
+test_routes_apply_fails() {
+  cli_setup
+  tunnel_lab
+  echo 'fail "10.1.0.0/16 already has another route: 10.1.0.0/16 dev docker0"' >"$SCRIPT_DIR/on-apply"
+  cli routes add 10.1.0.0/16
+  assert_eq "the tunnel refuses the list: exits 1 with one reason" "1 Error: Could not apply the change to the tunnel: \
+10.1.0.0/16 already has another route: 10.1.0.0/16 dev docker0. The profile file is as it was before" "$STATUS $ERR"
+  assert_eq "the tunnel refuses the list: the file is as before, no result" "$CLI_PROFILES " "$FILE $OUT"
+  pending_is "after a change that was refused" ""
+
+  # The reason is the last ERROR line: after a failed rollback it also asks for a reconnect
+  printf '%s\n' 'message ERROR first' 'message ERROR "last, reconnect the VPN"' 'warn later' 'exit 1' >"$SCRIPT_DIR/on-apply"
+  cli split off
+  assert_contains "the last ERROR line is the reason" "to the tunnel: last, reconnect the VPN. The" "$ERR"
+  assert_eq "split off refused: the file is as before" "1 $CLI_PROFILES" "$STATUS $FILE"
+
+  echo 'exit 1' >"$SCRIPT_DIR/on-apply"
+  cli routes remove corp.example.com
+  assert_contains "nothing in the journal: the result of the unit" "to the tunnel: Unit result: exit-code. The" "$ERR"
+  STUB_ENV=(RESULT=timeout)
+  cli routes remove corp.example.com
+  assert_contains "a timeout" "to the tunnel: it took too long. The" "$ERR"
+
+  # The unit did not run: the journal of an earlier run is not the reason
+  STUB_ENV=(START_ERROR=$'Failed to start openfortivpn-split@lab.service: Access denied\nSee system logs for details.')
+  cli routes add 10.1.0.0/16
+  assert_eq "the unit may not be started: the reason of systemctl" "1 Error: Could not apply the change to the tunnel: \
+Failed to start openfortivpn-split@lab.service: Access denied. The profile file is as it was before" "$STATUS $ERR"
+  assert_eq "the unit may not be started: the file is as before" "$CLI_PROFILES" "$FILE"
+
+  # An editor saves while the list is being applied
+  STUB_ENV=()
+  printf '%s\n' 'echo "route = 10.3.0.0/16" >>"$HOME/.config/openfortivpn-profiles.conf"' 'fail "no"' \
+    >"$SCRIPT_DIR/on-apply"
+  cli routes add 10.1.0.0/16
+  assert_eq "the file was edited meanwhile: it stays" "1 $ADDED"$'\nroute = 10.3.0.0/16' "$STATUS $FILE"
+  assert_eq "the file was edited meanwhile: says so" "Error: Could not apply the change to the tunnel: no. \
+~/.config/openfortivpn-profiles.conf was changed by another program and is left as it is" "$ERR"
+  pending_is "after that" apply
+}
+
+test_routes_apply() {
+  local changed="$CLI_PROFILES"$'\nroute = 10.4.0.0/16'
+  cli_setup
+  printf '%s\n' "$changed" >"$CONFIG"
+  cli routes apply --profile lab
+  assert_eq "apply, disconnected" "0 It takes effect when lab connects" "$STATUS $LOG$ERR$OUT"
+  cli routes apply --profile work
+  assert_contains "apply without a split line: the list is not used" "0 The split tunnel of work is off" "$STATUS $OUT"
+  tunnel lab active "legacy run-1"
+  cli routes apply
+  assert_contains "apply to a tunnel without the split mode: asks for a reconnect" "reconnect" "$OUT"
+  assert_eq "apply to a tunnel without the split mode: starts nothing" "0 " "$STATUS $LOG$ERR"
+
+  tunnel_lab
+  cli routes apply
+  assert_eq "apply: starts the unit" "0 $APPLY_LAB Applied to the tunnel" "$STATUS $LOG $ERR$OUT"
+  pending_is "after apply" ""
+
+  echo 'fail "no DNS"' >"$SCRIPT_DIR/on-apply"
+  printf '%s\n' "$changed" "route = 10.5.0.0/16" >"$CONFIG"
+  cli routes apply
+  assert_eq "apply fails: exits 1 with the reason" \
+    "1 Error: Could not apply the profile file to the tunnel: no DNS" "$STATUS $ERR$OUT"
+  assert_eq "apply fails: the file stays as the user wrote it" "$changed"$'\nroute = 10.5.0.0/16' "$FILE"
+  pending_is "after a failed apply" apply
+
+  printf '%s\n' "$changed" "route = 10.5.0.1/16" >"$CONFIG"
+  cli routes apply
+  assert_contains "apply of an invalid file: the place" "openfortivpn-profiles.conf:9: invalid route" "$ERR"
+  assert_eq "apply of an invalid file: exits 1, starts nothing" "1 " "$STATUS $LOG"
+}
+
+# A system part of another version would reject the file or ignore it
+test_routes_system_part() {
+  local file target reason
+  cli_setup
+  tunnel_lab
+  for file in "${!TARGETS[@]}"; do
+    # Users may not read the directory of the polkit rules
+    [[ "$file" != 50-openfortivpn.rules ]] || continue
+    target="${TARGETS[$file]#* }"
+    reason="$target is not that of this version of the plugin, run \
+~/.config/omarchy/plugins/sergey-frv.openfortivpn/install.sh"
+    mv "$SYSTEM$target" "$SCRIPT_DIR/kept"
+    cli routes add 10.1.0.0/16
+    assert_refused "$file is not installed" "$reason"
+    echo "previous" >"$SYSTEM$target"
+    cli split off
+    assert_refused "$file differs from the plugin" "$reason"
+    mv -f "$SCRIPT_DIR/kept" "$SYSTEM$target"
+  done
+  cli routes remove corp.example.com
+  assert_eq "the files are the same again: exits 0" "0 " "$STATUS $ERR"
+
+  # Otherwise the change goes to one file and root applies another
+  cli_setup
+  echo "elsewhere" >>"$SYSTEM$SPLIT_SOURCE"
+  reason="$SPLIT_SOURCE does not name ~/.config/openfortivpn-profiles.conf, run \
+~/.config/omarchy/plugins/sergey-frv.openfortivpn/install.sh"
+  cli routes add --profile lab 10.1.0.0/16
+  assert_refused "root reads another profile file" "$reason"
+  cli routes apply --profile lab
+  assert_refused "routes apply when root reads another profile file" "$reason"
+  cli routes list --profile lab --json
+  assert_eq "routes list needs no system part" 0 "$STATUS"
+}
+
+# cli_start <argument>...: starts fortivpn in a process group of its own, CLI_PID
+cli_start() {
+  : >"$SCRIPT_DIR/log"
+  CLI_PREFIX=(exec setsid)
+  cli_exec "$@" >"$SCRIPT_DIR/out" 2>"$SCRIPT_DIR/err" &
+  CLI_PID=$!
+  CLI_PREFIX=()
+}
+
+# until_true <command>...: waits for the command to succeed, at most 10 s
+until_true() {
+  local i
+  for ((i = 0; i < 500; i++)); do
+    ! "$@" || return 0
+    sleep 0.02
+  done
+  fail "the test waited in vain for: $*"
+}
+
+# Makes the next change wait in the unit until the file release exists
+hold_apply() {
+  rm -f "${SCRIPT_DIR:?}/applying" "${SCRIPT_DIR:?}/release"
+  # shellcheck disable=SC2016 # expanded by the stub
+  echo ': >"$SCRIPT_DIR/applying"; until [[ -e "$SCRIPT_DIR/release" ]]; do sleep 0.02; done' >"$SCRIPT_DIR/on-apply"
+}
+
+waits_for_lock() { pgrep -s "$1" -x flock >/dev/null; }
+
+finish_cli() {
+  wait "$CLI_PID"
+  STATUS=$?
+  cli_results
+}
+
+test_routes_signals() {
+  local signal
+  for signal in INT TERM HUP; do
+    cli_setup
+    tunnel_lab
+    hold_apply
+    cli_start routes add 10.1.0.0/16
+    until_true test -e "$SCRIPT_DIR/applying"
+    # As Ctrl+C does: to all processes of the terminal
+    kill -s "$signal" -- "-$CLI_PID"
+    sleep 0.1
+    touch "$SCRIPT_DIR/release"
+    finish_cli
+    assert_eq "SIG$signal while the list is being applied: the command ends as usual" \
+      "0 Applied to the tunnel" "$STATUS ${OUT##*$'\n'}$ERR"
+    pending_is "after SIG$signal" ""
+
+    cli_setup
+    tunnel_lab
+    hold_apply
+    echo 'fail "refused"' >>"$SCRIPT_DIR/on-apply"
+    cli_start routes add 10.1.0.0/16
+    until_true test -e "$SCRIPT_DIR/applying"
+    kill -s "$signal" -- "-$CLI_PID"
+    sleep 0.1
+    touch "$SCRIPT_DIR/release"
+    finish_cli
+    assert_eq "SIG$signal, then the tunnel refuses the list: the file is as before" "1 $CLI_PROFILES" "$STATUS $FILE"
+
+    # While it waits for its turn nothing has changed yet, so the command just ends
+    cli_setup
+    tunnel_lab
+    mkdir -p "$SCRIPT_HOME/.local/state/fortivpn"
+    exec 8>"$SCRIPT_HOME/.local/state/fortivpn/profiles.lock"
+    flock 8
+    cli_start routes add 10.1.0.0/16 8>&-
+    until_true waits_for_lock "$CLI_PID"
+    kill -s "$signal" -- "-$CLI_PID"
+    finish_cli 2>/dev/null
+    exec 8>&-
+    assert_eq "SIG$signal while waiting for another command: ends, changes nothing" "ended  $CLI_PROFILES" \
+      "$( ((STATUS > 0)) && echo ended) $LOG $FILE"
+  done
+
+  # SIGKILL for fortivpn alone, as the panel does after its timeout: the systemctl it has started still holds the lock
+  cli_setup
+  tunnel_lab
+  hold_apply
+  cli_start routes add 10.1.0.0/16
+  until_true test -e "$SCRIPT_DIR/applying"
+  kill -KILL "$CLI_PID"
+  wait "$CLI_PID" 2>/dev/null
+  cli_start routes add 10.2.0.0/16
+  until_true waits_for_lock "$CLI_PID"
+  touch "$SCRIPT_DIR/release"
+  finish_cli
+  assert_eq "a command after SIGKILL: waits for the change that is still running" \
+    "0 $ADDED"$'\nroute = 10.2.0.0/16' "$STATUS$ERR $FILE"
+  pending_is "after a command that followed SIGKILL" ""
+
+  # SIGKILL cannot be ignored: the file is ahead of the tunnel, and the lock is free again
+  cli_setup
+  tunnel_lab
+  hold_apply
+  cli_start routes add 10.1.0.0/16
+  until_true test -e "$SCRIPT_DIR/applying"
+  kill -KILL -- "-$CLI_PID"
+  finish_cli 2>/dev/null
+  pending_is "after SIGKILL" apply
+  rm "$SCRIPT_DIR/on-apply"
+  cli routes add 10.1.0.0/16
+  assert_contains "the same command after SIGKILL: says that the file is not applied" \
+    "fortivpn routes apply --profile lab" "$OUT"
+  cli routes apply
+  pending_is "after SIGKILL and routes apply" ""
+}
+
+test_routes_lock() {
+  local first line
+  cli_setup
+  tunnel_lab
+  hold_apply
+  cli_start routes add 10.1.0.0/16
+  first="$CLI_PID"
+  until_true test -e "$SCRIPT_DIR/applying"
+  cli_start routes add 10.2.0.0/16
+  until_true waits_for_lock "$CLI_PID"
+  assert_eq "a second command waits: the file has only the first change" "$ADDED" "$(<"$CONFIG")"
+  touch "$SCRIPT_DIR/release"
+  wait "$first"
+  assert_eq "the first command: exits 0" 0 "$?"
+  finish_cli
+  assert_eq "the second command: exits 0, the file has both changes" "0 $ADDED"$'\nroute = 10.2.0.0/16' "$STATUS $FILE"
+  pending_is "after two commands" ""
+
+  # routes apply waits as well, routes list does not
+  sed -i 's/^PROFILES_LOCK_TIMEOUT=60/PROFILES_LOCK_TIMEOUT=0.1/' "$PLUGIN/bin/fortivpn"
+  exec 8>"$SCRIPT_HOME/.local/state/fortivpn/profiles.lock"
+  flock 8
+  for line in "routes add 10.4.0.0/16" "routes apply" "split off"; do
+    # shellcheck disable=SC2086 # several words
+    cli $line 8>&-
+    assert_eq "$line, the lock stays busy: exits 1, starts nothing" \
+      "1  Error: Another fortivpn command is still changing the profiles, try again later" "$STATUS $LOG $ERR"
+    assert_not_contains "$line, the lock stays busy: the file is unchanged" 10.4.0.0/16 "$FILE"
+  done
+  cli routes list --json 8>&-
+  assert_eq "routes list does not wait" 0 "$STATUS"
+  exec 8>&-
+
+  rm -rf "${SCRIPT_HOME:?}/.local/state/fortivpn"
+  touch "$SCRIPT_HOME/.local/state/fortivpn"
+  cli routes apply
+  assert_eq "no place for the lock" "1 Error: Cannot open ~/.local/state/fortivpn/profiles.lock" "$STATUS $ERR"
+}
+
+test_status_mode() {
+  local before='"profile":"lab","state":"up","url":null,"message":null,"ip":"192.0.2.99","since":1700000000'
+  cli_setup
+  cli status --json
+  assert_eq "status --json, disconnected: mode is null" \
+    '{"profile":null,"state":"down","url":null,"message":null,"ip":null,"since":null,"mode":null}' "$OUT"
+  tunnel lab activating "managed run-1"
+  cli status --json
+  assert_eq "status --json, connecting: mode is null" null "$(jq -r .mode <<<"$OUT")"
+  tunnel_lab
+  cli status --json
+  assert_eq "status --json, split tunnel" "{$before,\"mode\":\"split\"}" "$OUT"
+  tunnel lab active "managed run-1" "split false"
+  cli status --json
+  assert_eq "status --json, split = false" "{$before,\"mode\":\"full\"}" "$OUT"
+  tunnel lab active "legacy run-1"
+  cli status --json
+  assert_eq "status --json, no split line" "{$before,\"mode\":\"full\"}" "$OUT"
+  tunnel lab active
+  cli status --json
+  assert_eq "status --json, connected before the update of the plugin" "{$before,\"mode\":\"full\"}" "$OUT"
+  tunnel lab active "managed run-0" "$APPLIED"
+  cli status --json
+  assert_eq "status --json, the state belongs to another run" full "$(jq -r .mode <<<"$OUT")"
+  cli status
+  assert_eq "status as text has no new line" $'VPN is up: lab\nAddress: 192.0.2.99' "$(head -n 2 <<<"$OUT")"
+  assert_eq "status as text: three lines" 3 "$(wc -l <<<"$OUT")"
+}
+
+test_usage_split() {
+  local command
+  run_case usage
+  for command in "routes list" "routes add" "routes remove" "routes apply" "split on|off" "--profile <profile>"; do
+    assert_contains "the help names $command" "$command" "$OUT"
+  done
+}
+
+# ────────────────────────────────────────────────────────────────────────────────
 
 test_source_guard
 test_help
@@ -1848,6 +2587,20 @@ test_split_units
 test_saml_conf_settings
 test_scripts_parse
 test_wrapper_mode
+test_routes_profile
+test_routes_arguments
+test_routes_list
+test_routes_pending
+test_routes_change
+test_routes_values
+test_split_command
+test_routes_apply_fails
+test_routes_apply
+test_routes_system_part
+test_routes_signals
+test_routes_lock
+test_status_mode
+test_usage_split
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 ((failed == 0))
