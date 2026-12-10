@@ -228,9 +228,10 @@ Root-скрипт подключает только копию парсера и
 ### Юниты
 
 - Drop-in `saml.conf`: `Wants=openfortivpn-split-refresh@%i.timer` в `[Unit]`,
-  `ExecStartPost=/usr/local/lib/openfortivpn-split up %i`, `ExecStopPost=/usr/local/lib/openfortivpn-split down %i`.
+  `ExecStartPost=/usr/local/lib/openfortivpn-split up %i`, `ExecStopPost=/usr/local/lib/openfortivpn-split down %i`,
+  `TimeoutStopSec=20s`: 15 с ожидания блокировки в `down` и время на очистку. По умолчанию на Omarchy — 5 с.
 - Таймер: `BindsTo=openfortivpn@%i.service` и `After=openfortivpn@%i.service`. Запускает его `Wants=`, останавливает
-  `BindsTo=`.
+  `BindsTo=`. `AccuracySec=10s`: значение по умолчанию добавило бы к 5 минутам ещё до минуты.
 - Оба oneshot-юнита: `PartOf=` и `After=openfortivpn@%i.service`, `TimeoutStartSec=45s`. Отключение VPN сначала
   останавливает их, затем туннель. `Requires=` и `BindsTo=` им не ставятся: запуск `apply` поднял бы VPN.
 - `openfortivpn-split@.service`: `StartLimitIntervalSec=0`, чтобы серия `routes add` не упёрлась в лимит 5 запусков за
@@ -576,16 +577,35 @@ fortivpn split on|off  [--profile P]
 - Create: `system/openfortivpn-split-refresh@.timer`
 - Modify: `tests/fortivpn.test.sh`
 - Modify: `tests/model.test.mjs`
+- Modify: `tests/split-netns.test.sh`
 
-- [ ] написать тесты обёртки с подменённым `prepare`: `legacy` — прежние аргументы, `managed` — добавлен
+- [x] написать тесты обёртки с подменённым `prepare`: `legacy` — прежние аргументы, `managed` — добавлен
   `--set-routes=0` при каждом перезапуске, ошибка `prepare` — openfortivpn не запускается
-- [ ] написать тесты файлов: пути, `%i` вместо `%I`, `ExecStartPost`, `ExecStopPost`, `Wants=` на таймер, `BindsTo=` и
+- [x] написать тесты файлов: пути, `%i` вместо `%I`, `ExecStartPost`, `ExecStopPost`, `Wants=` на таймер, `BindsTo=` и
   `After=` таймера, `PartOf=`, `After=`, `TimeoutStartSec=` oneshot-юнитов, `StartLimitIntervalSec=0`
-- [ ] написать тест правила polkit в node: `wheel` может только `start` для `openfortivpn-split@<profile>.service`;
+- [x] написать тест правила polkit в node: `wheel` может только `start` для `openfortivpn-split@<profile>.service`;
   остальные новые юниты и действия не разрешены
-- [ ] изменить обёртку, drop-in и правило, добавить юниты
-- [ ] проверить временную копию юнитов через `systemd-analyze verify`, подставив путь скрипта из проекта
-- [ ] run tests - must pass before task 8
+- [x] изменить обёртку, drop-in и правило, добавить юниты
+- [x] проверить временную копию юнитов через `systemd-analyze verify`, подставив путь скрипта из проекта
+- [x] run tests - must pass before task 8
+
+Результаты (2026-12-10): `tests/fortivpn.test.sh` — 374 passed, `tests/split.test.sh` — 826 passed,
+`tests/split-netns.test.sh` — 202 passed, `node --test tests/` — 36 pass; ошибок нет.
+
+- Обёртка один раз вызывает `prepare`, программу задаёт `OPENFORTIVPN_SPLIT`. Режим действует при всех перезапусках
+  openfortivpn. Остановка юнита во время `prepare` — чистая остановка, а не сбой; openfortivpn не запускается.
+- `connect` в `tests/split-netns.test.sh` больше не вызывает `prepare`: это делает настоящая обёртка.
+- `TimeoutStopSec=20s` нужен, когда VPN оборвался сам: `PartOf=` действует только при остановке юнита, и `down` может
+  застать `refresh`, который до 10 с ждёт DNS. По журналу openfortivpn останавливается быстрее чем за секунду, поэтому
+  обычное отключение дольше не станет; зависший процесс получит SIGKILL через 20 с, а не через 5.
+- `systemd-analyze verify` на временных копиях: код 0 и пустой вывод для всех четырёх юнитов с профилем `work-old`.
+  Отладочный вывод подтверждает `Wants=`, `BindsTo=`, `PartOf=`, `After=`, тайм-ауты и профиль `work-old` в командах.
+- Тест polkit проверяет 19 действий на похожих именах обоих юнитов. Ослабленные варианты выражения тест ловит.
+- ⚠️ Для Task 8, порядок важен для безопасности. На `StartTransientUnit` systemd 262 спрашивает polkit с тем же именем и
+  действием `start`. Свой юнит под разрешённым именем пользователь не создаст, только пока установлен шаблон с этим
+  именем. `install.sh` ставит юниты раньше правила polkit, `uninstall.sh` удаляет правило раньше юнитов.
+- ⚠️ До Task 8 `install.sh` ставит новый drop-in без скрипта, на который тот ссылается: эту версию не устанавливать.
+- ⚠️ Не проверены: запуск юнитов в systemd, срабатывание таймера, правило в настоящем polkit.
 
 ### Task 8: Установка и удаление
 
@@ -594,8 +614,8 @@ fortivpn split on|off  [--profile P]
 - Modify: `uninstall.sh`
 - Modify: `tests/fortivpn.test.sh`
 
-- [ ] написать тесты: владельцы и права новых файлов, порядок (скрипты и юниты раньше drop-in), содержимое
-  `split-source`, повторный запуск
+- [ ] написать тесты: владельцы и права новых файлов, порядок (скрипты и юниты раньше drop-in и правила polkit; при
+  удалении правило раньше юнитов), содержимое `split-source`, повторный запуск
 - [ ] `install.sh`: поставить новые файлы и пакет `bind` (в нём `dig`), если его нет; активный туннель не перезапускать
 - [ ] `uninstall.sh`: удалить новые файлы, юниты и `/run/openfortivpn-split`; пакет `bind` оставить
 - [ ] написать тест удаления после частичной установки

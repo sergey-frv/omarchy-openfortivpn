@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 
 # Tests for bin/fortivpn, the SAML wrapper system/openfortivpn-saml (run against a fake openfortivpn named by
-# OPENFORTIVPN_BIN) and install.sh/uninstall.sh (run with every system command replaced by a recording stub).
+# OPENFORTIVPN_BIN and a fake openfortivpn-split named by OPENFORTIVPN_SPLIT), the settings of the systemd units and
+# install.sh/uninstall.sh (run with every system command replaced by a recording stub).
 # Run: bash tests/fortivpn.test.sh
 # Plain bash, no framework. Every case runs in a child `bash -c` that sources bin/fortivpn,
 # so the code under test runs with `set -euo pipefail` as in production and an `exit` ends only that case.
@@ -829,6 +830,7 @@ test_usage_names_the_paste() {
 
 WRAPPER="$ROOT/system/openfortivpn-saml"
 FAKE="$TMP/fake-openfortivpn"
+FAKE_SPLIT="$TMP/fake-openfortivpn-split"
 
 LISTENING="INFO:   Listening for SAML login on port 8020"
 GIVE_UP="ERROR:  Finally failed to retrieve SAML authentication token"
@@ -909,16 +911,53 @@ case "${runs[n - 1]}" in
     ;;
 esac
 EOF
-chmod +x "$FAKE"
 
-# start_wrapper <profile> <fake runs>: starts the wrapper against the fake in the background, inside a child
+# The wrapper runs it through OPENFORTIVPN_SPLIT
+cat >"$FAKE_SPLIT" <<'EOF'
+#!/usr/bin/env bash
+# Fake openfortivpn-split. Every call appends its arguments and the number of runs of openfortivpn so far to
+# FAKE_DIR/split. FAKE_MODE is the mode it prints, or
+#   error             fails as the real prepare does for an invalid line of the profile file
+#   until-term        waits for SIGTERM, then fails as the real prepare does
+#   legacy-on-term    waits for SIGTERM, which comes too late to stop it
+
+printf '%s, %s runs\n' "$*" "$(cat "$FAKE_DIR/count" 2>/dev/null || echo 0)" >>"$FAKE_DIR/split"
+
+wait_for_term() {
+  local i
+  echo "$$ $PPID" >"$FAKE_DIR/ready.tmp"
+  mv "$FAKE_DIR/ready.tmp" "$FAKE_DIR/ready"
+  for ((i = 0; i < 100; i++)); do sleep 0.1; done
+  exit 99
+}
+
+case "$FAKE_MODE" in
+  error)
+    echo "ERROR:  profiles.conf:3: invalid route" >&2
+    exit 1
+    ;;
+  until-term)
+    trap 'echo "ERROR:  stopped by a signal" >&2; exit 1' TERM
+    wait_for_term
+    ;;
+  legacy-on-term)
+    trap 'echo legacy; exit 0' TERM
+    wait_for_term
+    ;;
+  *) echo "$FAKE_MODE" ;;
+esac
+EOF
+chmod +x "$FAKE" "$FAKE_SPLIT"
+
+# start_wrapper <profile> <fake runs> [mode]: starts the wrapper against the fakes in the background, inside a child
 # bash that ends the output with "status N" and reports on stderr when the wrapper was killed by a signal.
-# Sets WRAPPER_DIR, the state of the fake and the output of the case, and WRAPPER_RUNNER, the child bash
+# Sets WRAPPER_DIR, the state of the fakes and the output of the case, and WRAPPER_RUNNER, the child bash
 start_wrapper() {
   WRAPPER_DIR="$(mktemp -d "$TMP/wrapper.XXXXXX")"
   FAKE_PID=""
   WRAPPER_PID=""
-  env OPENFORTIVPN_BIN="$FAKE" FAKE_DIR="$WRAPPER_DIR" FAKE_RUNS="$2" \
+  env OPENFORTIVPN_BIN="$FAKE" OPENFORTIVPN_SPLIT="$FAKE_SPLIT" \
+    FAKE_DIR="$WRAPPER_DIR" FAKE_RUNS="$2" FAKE_MODE="${3:-legacy}" \
     LISTENING="$LISTENING" GIVE_UP="$GIVE_UP" TUNNEL_UP="$TUNNEL_UP" CLOSED="$CLOSED" \
     bash -c '"$1" "$2"; echo "status $?"' wrapper-test "$WRAPPER" "$1" \
     >"$WRAPPER_DIR/out" 2>"$WRAPPER_DIR/err" </dev/null &
@@ -1108,6 +1147,67 @@ test_wrapper_openfortivpn_killed() {
   assert_eq "$name: one run" 1 "$RUNS"
 }
 
+# The exact arguments: a profile without a split line connects as before split tunnels
+test_wrapper_legacy() {
+  local name="wrapper with a profile in the legacy mode"
+  start_wrapper work "give-up tunnel" legacy
+  finish_wrapper "$name"
+  assert_eq "$name: asks for the mode once, before openfortivpn starts" "prepare work, 0 runs" \
+    "$(<"$WRAPPER_DIR/split")"
+  assert_eq "$name: the arguments of openfortivpn" \
+    "$(lines "-c /etc/openfortivpn/work.conf --saml-login" "-c /etc/openfortivpn/work.conf --saml-login")" \
+    "$(<"$WRAPPER_DIR/args")"
+  assert_eq "$name: the output is that of openfortivpn" "$(lines "$LISTENING" "$GIVE_UP" "$LISTENING")" \
+    "$(head -n 3 <<<"$OUT")"
+}
+
+test_wrapper_managed() {
+  local name="wrapper with a profile in the managed mode"
+  start_wrapper work "give-up give-up tunnel" managed
+  finish_wrapper "$name"
+  assert_eq "$name: asks for the mode once, before openfortivpn starts" "prepare work, 0 runs" \
+    "$(<"$WRAPPER_DIR/split")"
+  assert_eq "$name: three runs" 3 "$RUNS"
+  assert_eq "$name: no run sets routes" "-c /etc/openfortivpn/work.conf --saml-login --set-routes=0" \
+    "$(sort -u "$WRAPPER_DIR/args")"
+  assert_eq "$name: exits with the status of the last run" 0 "$STATUS"
+  assert_eq "$name: nothing on stderr" "" "$ERR"
+}
+
+test_wrapper_prepare_fails() {
+  local name="wrapper when the list of the profile is invalid"
+  start_wrapper work "tunnel" error
+  finish_wrapper "$name"
+  assert_eq "$name: openfortivpn is not run" 0 "$RUNS"
+  assert_eq "$name: exits 1" 1 "$STATUS"
+  assert_eq "$name: the reason is the only message" "ERROR:  profiles.conf:3: invalid route" "$OUT$ERR"
+
+  name="wrapper without openfortivpn-split"
+  FAKE_SPLIT="$TMP/missing" start_wrapper work "tunnel"
+  finish_wrapper "$name"
+  assert_eq "$name: openfortivpn is not run" 0 "$RUNS"
+  assert_eq "$name: exits 1" 1 "$STATUS"
+  assert_contains "$name: says so" "$TMP/missing: No such file" "$ERR"
+}
+
+# systemd stops the unit while the profile file is read: a clean stop, not a failure
+test_wrapper_term_during_prepare() {
+  local mode name
+  for mode in until-term legacy-on-term; do
+    name="wrapper on SIGTERM during prepare ($mode)"
+    start_wrapper work "wait-for-login tunnel" "$mode"
+    if wait_ready; then
+      kill -TERM "$WRAPPER_PID" "$FAKE_PID"
+    else
+      fail "$name: the fake gets ready"
+    fi
+    finish_wrapper "$name"
+    assert_contains "$name: ends by SIGTERM itself" "Terminated" "$ERR"
+    assert_eq "$name: the parent sees the status of SIGTERM" 143 "$STATUS"
+    assert_eq "$name: openfortivpn is not run" 0 "$RUNS"
+  done
+}
+
 test_wrapper_invalid_profile() {
   local profile
   for profile in "bad/name" "../work" "a b" ""; do
@@ -1117,6 +1217,8 @@ test_wrapper_invalid_profile() {
       "ERROR:  invalid profile '$profile'" "$OUT"
     assert_eq "wrapper with the profile '$profile': exits 1" 1 "$STATUS"
     assert_eq "wrapper with the profile '$profile': openfortivpn is not run" 0 "$RUNS"
+    assert_eq "wrapper with the profile '$profile': openfortivpn-split is not run" "" \
+      "$(cat "$WRAPPER_DIR/split" 2>/dev/null)"
   done
 
   # systemd passes LANG of locale.conf on to the unit
@@ -1303,6 +1405,64 @@ test_uninstall_wrapper() {
   assert_eq "uninstall.sh removes the wrapper the drop-in runs" 1 "$(grep -cxF "sudo rm -f $exec_start" <<<"$LOG")"
 }
 
+# assert_settings <file> <section> <all settings of the section, in any order>: comments are left out
+assert_settings() {
+  assert_eq "$1: [$2]" "$(sort <<<"$3")" "$(awk -v section="[$2]" '
+    /^#/ || /^$/ { next }
+    /^\[/ { current = $0; next }
+    current == section' "$ROOT/system/$1" | sort)"
+}
+
+# The relations between the units are explained in the units themselves
+test_split_units() {
+  local unit settings
+  assert_settings saml.conf Unit 'Description=OpenFortiVPN for %i
+Wants=openfortivpn-split-refresh@%i.timer'
+  assert_settings saml.conf Service 'ExecStart=
+ExecStart=/usr/local/lib/openfortivpn-saml %i
+ExecStartPost=/usr/local/lib/openfortivpn-split up %i
+ExecStopPost=/usr/local/lib/openfortivpn-split down %i
+NotifyAccess=all
+SyslogIdentifier=openfortivpn
+Restart=no
+TimeoutStartSec=5min
+TimeoutStopSec=20s'
+
+  assert_settings openfortivpn-split@.service Unit 'Description=Apply the split tunnel list of %i
+PartOf=openfortivpn@%i.service
+After=openfortivpn@%i.service
+StartLimitIntervalSec=0'
+  assert_settings openfortivpn-split@.service Service 'Type=oneshot
+ExecStart=/usr/local/lib/openfortivpn-split apply %i
+TimeoutStartSec=45s'
+
+  assert_settings openfortivpn-split-refresh@.service Unit 'Description=Refresh the split tunnel addresses of %i
+PartOf=openfortivpn@%i.service
+After=openfortivpn@%i.service'
+  assert_settings openfortivpn-split-refresh@.service Service 'Type=oneshot
+ExecStart=/usr/local/lib/openfortivpn-split refresh %i
+TimeoutStartSec=45s'
+
+  assert_settings openfortivpn-split-refresh@.timer Unit 'Description=Refresh the split tunnel addresses of %i regularly
+BindsTo=openfortivpn@%i.service
+After=openfortivpn@%i.service'
+  assert_settings openfortivpn-split-refresh@.timer Timer 'OnActiveSec=5min
+OnUnitActiveSec=5min
+AccuracySec=10s'
+
+  # The VPN starts the timer, nothing else does: no [Install]. %I would turn "-" of a profile name into "/"
+  for unit in saml.conf openfortivpn-split@.service openfortivpn-split-refresh@.service \
+    openfortivpn-split-refresh@.timer; do
+    settings="$(grep -v '^#' "$ROOT/system/$unit")"
+    assert_not_contains "$unit: %i, never %I" "%I" "$settings"
+    assert_not_contains "$unit: no [Install]" "[Install]" "$settings"
+  done
+
+  # shellcheck disable=SC2016 # the text of the wrapper
+  assert_contains "the wrapper runs the script of the units" \
+    '${OPENFORTIVPN_SPLIT:-/usr/local/lib/openfortivpn-split}' "$(<"$WRAPPER")"
+}
+
 test_saml_conf_settings() {
   local conf
   conf="$(<"$SAML_CONF")"
@@ -1383,6 +1543,10 @@ test_wrapper_term_while_up
 test_wrapper_term_then_give_up
 test_wrapper_term_during_wait
 test_wrapper_openfortivpn_killed
+test_wrapper_legacy
+test_wrapper_managed
+test_wrapper_prepare_fails
+test_wrapper_term_during_prepare
 test_wrapper_invalid_profile
 test_wrapper_profile_names
 test_wrapper_paths_match
@@ -1390,6 +1554,7 @@ test_install_wrapper
 test_install_non_ascii_profile
 test_install_profiles
 test_uninstall_wrapper
+test_split_units
 test_saml_conf_settings
 test_scripts_parse
 test_wrapper_mode

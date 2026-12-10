@@ -1,0 +1,15 @@
+# Starts openfortivpn-split-refresh@%i.service every 5 minutes while the VPN is up.
+# Install as /etc/systemd/system/openfortivpn-split-refresh@.timer.
+#
+# Wants= in the drop-in of openfortivpn@.service starts the timer, so it is not enabled. After=: it waits until the
+# tunnel is up and its routes are set. BindsTo=: it stops with the VPN, also when the VPN fails.
+[Unit]
+Description=Refresh the split tunnel addresses of %i regularly
+BindsTo=openfortivpn@%i.service
+After=openfortivpn@%i.service
+
+# AccuracySec= because the default may add a minute to each interval
+[Timer]
+OnActiveSec=5min
+OnUnitActiveSec=5min
+AccuracySec=10s

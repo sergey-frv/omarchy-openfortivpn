@@ -336,18 +336,19 @@ apply() {
   run_split apply
 }
 
-# connect <settings>: the start of the unit: prepare, the tunnel, up. Sets CONNECTED, all routes before up
+# connect <settings>: the start of the unit: the wrapper with prepare and the tunnel, then up. Sets CONNECTED, all
+# routes before up
 connect() {
   set_list "$1"
   set_answer "$CORP"
-  run_split prepare
-  assert_eq "prepare: a managed tunnel" "0 managed" "$STATUS $OUT"
 
   : >"$TMP/echoes"
-  GATEWAY="$GATEWAY" ECHOES="$TMP/echoes" OPENFORTIVPN_BIN="$TMP/openfortivpn" "$WRAPPER" work &
+  GATEWAY="$GATEWAY" ECHOES="$TMP/echoes" OPENFORTIVPN_BIN="$TMP/openfortivpn" OPENFORTIVPN_SPLIT="$SPLIT" \
+    "$WRAPPER" work &
   TUNNEL_PID=$!
   echo "$TUNNEL_PID" >"$TMP/wrapper.pid"
   wait_for test -s "$TMP/echoes" || { echo "no connection to the gateway"; exit 1; }
+  assert_eq "prepare: a managed tunnel" "managed $RUN" "$(<"$TMP/run/work/mode")"
 
   new_side
   VPN="$SIDE"

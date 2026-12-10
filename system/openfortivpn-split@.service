@@ -1,0 +1,18 @@
+# Applies the split and route lines of the profile file to the connected tunnel of the profile %i. `fortivpn` starts it
+# after a change of the file, the polkit rule allows that without a password.
+# Install as /etc/systemd/system/openfortivpn-split@.service.
+#
+# PartOf= and After=: stopping the VPN stops this unit first, so the change is undone before the tunnel goes down.
+# No Requires= or BindsTo=: they would start the VPN. Without the VPN the script changes nothing and fails.
+# StartLimitIntervalSec=0: several changes in a row are fine, the default allows five starts in 10 s.
+[Unit]
+Description=Apply the split tunnel list of %i
+PartOf=openfortivpn@%i.service
+After=openfortivpn@%i.service
+StartLimitIntervalSec=0
+
+# 45 s: up to 15 s for the lock, 5 s for the profile file and 10 s for DNS, the rest for the routes
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/openfortivpn-split apply %i
+TimeoutStartSec=45s
