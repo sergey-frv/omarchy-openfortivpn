@@ -821,7 +821,7 @@ printf '\n'
 STUB
 
   # Answers are the files dns.d/<server>/<name>; a server without a directory is silent. $DIG_LOST: so many first
-  # queries get no reply
+  # queries for each name get no reply. $DIG_SILENT: the name that never gets one, which takes a second
   cat >"$STUBS/dig" <<'STUB'
 #!/bin/bash
 source "${0%/*}/common"
@@ -833,7 +833,8 @@ for arg; do
 done
 [[ -z "${DIG_SLEEP:-}" ]] || sleep "$DIG_SLEEP"
 [[ -z "${DIG_TERM:-}" ]] || { kill -TERM "$(<"$CASE/pid")"; sleep "$DIG_TERM"; }
-if [[ ! -d "$CASE/dns.d/$server" ]] || (($(grep -c '' "$CASE/digs") <= ${DIG_LOST:-0})); then
+[[ "${DIG_SILENT:-}" != "$name" ]] || { sleep 1; server=none; }
+if [[ ! -d "$CASE/dns.d/$server" ]] || (($(grep -c -- " -q $name " "$CASE/digs") <= ${DIG_LOST:-0})); then
   echo ";; no servers could be reached"
   exit 9
 fi
@@ -1219,6 +1220,30 @@ test_dns_parallel() {
     main apply work' split-test "$SPLIT"
   assert_eq "slow DNS: the time is limited, the addresses stay" "0 40 1" \
     "$STATUS $(grep -c ^address <<<"$APPLIED") $((${EPOCHREALTIME/./} - ${started/./} < 8000000))"
+
+  # The only DNS server never answers for one name, and for the others the first packet is lost
+  local dead="${names[0]}"
+  rm "${CASE:?}/run/work/applied"
+  echo 10.0.0.53 >"$CASE/dns"
+  started="$EPOCHREALTIME"
+  run_split DIG_SILENT="$dead" DIG_LOST=1 -- bash -c 'source "$1"; DNS_TIMEOUT=5; main apply work' split-test "$SPLIT"
+  assert_eq "40 names, one is silent: all the others are resolved" "0 39" "$STATUS $(grep -c ^address <<<"$APPLIED")"
+  assert_eq "40 names, one is silent: the only warning" \
+    "WARN:   $dead has no address: only DNS lookups for it and its subdomains use the VPN" "$OUT"
+  assert_eq "40 names, one is silent: the time is limited" 1 "$((${EPOCHREALTIME/./} - ${started/./} < 8000000))"
+
+  # There is time for one of two names: the second in the list gets its turn too. 20 runs: the order is random
+  new_split_case $'split = true\nroute = dead.example.com\nroute = corp.example.com'
+  echo 10.0.0.53 >"$CASE/dns"
+  set_answer 10.0.0.53 corp.example.com 10.2.0.10
+  for _ in {1..20}; do
+    run_split DIG_SILENT=dead.example.com -- bash -c '
+      source "$1"
+      DNS_TIMEOUT=1 DNS_PARALLEL=1
+      main apply work' split-test "$SPLIT"
+    [[ "$APPLIED" != *$'\naddress '* ]] || break
+  done
+  assert_contains "no time for all names: not always the same ones lose" "address corp.example.com 10.2.0.10" "$APPLIED"
 }
 
 test_transitions() {
