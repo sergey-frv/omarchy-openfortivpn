@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2016 # the code in single quotes is expanded by the child bash
 
-# Tests for the parser of the profile file, system/openfortivpn-profiles.sh.
+# Tests for the parser and the editing functions of the profile file, system/openfortivpn-profiles.sh.
 # Run: bash tests/split.test.sh
 # Plain bash, no framework. Every case runs in a child `bash -c` with `set -euo pipefail`, as in install.sh, that
 # sources the parser and gets the profile file on stdin.
@@ -61,7 +61,7 @@ DUMP_ONE='
   rc=0
   profile_settings "$1" || rc=$?
   if ((rc == 0)); then
-    printf "found=%s split=%s\n" "$PROFILE_FOUND" "$PROFILE_SPLIT"
+    printf "found=%s split=%s\n" "${PROFILE_LINE:+1}" "$PROFILE_SPLIT"
     for route in "${PROFILE_ROUTES[@]}"; do printf "route %s\n" "$route"; done
   fi
   for warning in "${PROFILES_WARNINGS[@]}"; do printf "warning %s\n" "$warning"; done
@@ -173,7 +173,7 @@ test_profile_settings() {
   assert_settings "a name is not a pattern" '*' "$file" "found= split="
   assert_settings "a profile without settings" work "$WORK" "found=1 split="
   run_case 'profile_settings a <<<"$1"; profile_settings none <<<"$1"
-    printf "%s" "[$PROFILE_FOUND] [$PROFILE_SPLIT] [${PROFILE_ROUTES[*]}]"' "" "$file"
+    printf "%s" "[$PROFILE_LINE] [$PROFILE_SPLIT] [${PROFILE_ROUTES[*]}]"' "" "$file"
   assert_eq "a second call forgets the first" "0 [] [] []" "$STATUS $OUT"
 }
 
@@ -384,6 +384,269 @@ test_non_ascii() {
 }
 
 # ────────────────────────────────────────────────────────────────────────────────
+#  Editing the file
+# ────────────────────────────────────────────────────────────────────────────────
+
+# The file sits alone in its directory, so a leftover temporary file is seen
+EDIT_DIR="$TMP/edit"
+EDIT_FILE="$EDIT_DIR/profiles.conf"
+
+# run_edit <profile file text> <body>: runs the body, in which $1 is the file and `edit <function> <arguments>` calls
+# a function and prints "changed=<PROFILES_CHANGED>", or the error and exits with 1.
+# Sets OUT, STATUS and TEXT, the file afterwards with a final x that keeps the newlines at its end
+run_edit() {
+  rm -rf "$EDIT_DIR"
+  mkdir "$EDIT_DIR"
+  printf '%s' "$1" >"$EDIT_FILE"
+  run_edit_again "$2"
+}
+
+# run_edit_again <body>: the same for the file as it is
+run_edit_again() {
+  run_case '
+    edit() {
+      "$@" || { printf "error %s\n" "$PROFILES_ERROR"; exit 1; }
+      printf "changed=%s\n" "$PROFILES_CHANGED"
+    }
+    '"$1" "" "$EDIT_FILE"
+  TEXT="$(cat "$EDIT_FILE" && printf x)"
+}
+
+# assert_edit <name> <text before> <body> <text after>: the file is changed
+assert_edit() {
+  run_edit "$2" "$3"
+  assert_eq "$1" "0 changed=1 $4x" "$STATUS $OUT $TEXT"
+  assert_eq "$1: no temporary file is left" profiles.conf "$(ls -A "$EDIT_DIR")"
+}
+
+# assert_same <name> <text> <body>: success, the file is not written
+assert_same() {
+  local inode
+  run_edit "$2" 'stat -c %i "$1"; '"$3"
+  inode="$(stat -c %i "$EDIT_FILE")"
+  assert_eq "$1" "0 $inode"$'\n'"changed= $2x" "$STATUS $OUT $TEXT"
+}
+
+# assert_edit_error <name> <text> <body> <expected error>: the file is kept
+assert_edit_error() {
+  run_edit "$2" "$3"
+  assert_eq "$1" "1 error $4" "$STATUS $OUT"
+  assert_eq "$1: the file is kept" "$2x" "$TEXT"
+  assert_eq "$1: no temporary file is left" profiles.conf "$(ls -A "$EDIT_DIR")"
+}
+
+# Two profiles with comments, empty lines and uneven whitespace
+EDITED='# My profiles
+
+work | vpn.example.com:443 |
+  split=true
+# the office
+route = 10.0.0.0/16
+	route =  corp.example.com
+
+# the old one
+work-old|vpn-old.example.com:10443/staff|
+route = 10.0.0.0/16
+# the end
+'
+
+test_edit_add() {
+  assert_edit "add a route: after the last setting of the profile" "$EDITED" \
+    'edit profiles_add_route "$1" work 192.0.2.10' \
+    "${EDITED/$'corp.example.com\n'/$'corp.example.com\nroute = 192.0.2.10\n'}"
+  assert_edit "add a route to the last profile" "$EDITED" 'edit profiles_add_route "$1" work-old a.example.com' \
+    "${EDITED/$'\n# the end'/$'\nroute = a.example.com\n# the end'}"
+  assert_edit "add the first route: after split" $'work | a |\n\nsplit = true\n\nlab | b |\n' \
+    'edit profiles_add_route "$1" work 10.0.0.0/8' \
+    $'work | a |\n\nsplit = true\nroute = 10.0.0.0/8\n\nlab | b |\n'
+  assert_edit "add the first route: after split that stands below the routes" \
+    $'work | a |\nroute = 10.0.0.0/8\nsplit = true\n' 'edit profiles_add_route "$1" work a.example.com' \
+    $'work | a |\nroute = 10.0.0.0/8\nsplit = true\nroute = a.example.com\n'
+  assert_edit "add a route to a profile without settings" $'work | a |\n# note\nlab | b |\n' \
+    'edit profiles_add_route "$1" work 10.0.0.0/8' $'work | a |\nroute = 10.0.0.0/8\n# note\nlab | b |\n'
+  assert_edit "add a route to a file without a newline at the end" 'work | a |' \
+    'edit profiles_add_route "$1" work 10.0.0.0/8' $'work | a |\nroute = 10.0.0.0/8'
+  assert_edit "add a route to a file with CRLF" $'work | a |\r\nsplit = true\r\n' \
+    'edit profiles_add_route "$1" work 10.0.0.0/8' $'work | a |\r\nsplit = true\r\nroute = 10.0.0.0/8\r\n'
+  assert_edit "add a route: an error in another section does not matter" \
+    $'lab | b |\nsplit = maybe\nwork | a |\nbad name | c |\nroute = x\n' \
+    'edit profiles_add_route "$1" work 10.0.0.0/8' \
+    $'lab | b |\nsplit = maybe\nwork | a |\nroute = 10.0.0.0/8\nbad name | c |\nroute = x\n'
+  assert_same "add a route the profile has: nothing to change" "$EDITED" \
+    'edit profiles_add_route "$1" work corp.example.com'
+}
+
+test_edit_remove() {
+  assert_edit "remove a route: only from this profile" "$EDITED" 'edit profiles_remove_route "$1" work 10.0.0.0/16' \
+    "${EDITED/$'office\nroute = 10.0.0.0/16\n'/$'office\n'}"
+  assert_edit "remove a route from the last profile" "$EDITED" \
+    'edit profiles_remove_route "$1" work-old 10.0.0.0/16' "${EDITED/$'|\nroute = 10.0.0.0/16\n'/$'|\n'}"
+  assert_edit "remove a route that is listed twice: both lines" \
+    $'work | a |\nroute = 10.0.0.0/8\nroute = a.example.com\nroute=10.0.0.0/8\n' \
+    'edit profiles_remove_route "$1" work 10.0.0.0/8' $'work | a |\nroute = a.example.com\n'
+  assert_edit "remove the last line of a file without a newline at the end" $'work | a |\nroute = 10.0.0.0/8' \
+    'edit profiles_remove_route "$1" work 10.0.0.0/8' 'work | a |'
+  assert_edit_error "remove a route the profile does not have" "$EDITED" \
+    'edit profiles_remove_route "$1" work-old corp.example.com' \
+    "'corp.example.com' is not in the routes of the profile 'work-old'"
+  assert_edit_error "remove a part of a route" "$EDITED" 'edit profiles_remove_route "$1" work example.com' \
+    "'example.com' is not in the routes of the profile 'work'"
+  assert_edit_error "remove a pattern" "$EDITED" 'edit profiles_remove_route "$1" work "*"' \
+    "'*' is not in the routes of the profile 'work'"
+}
+
+test_edit_split() {
+  assert_edit "split on: after the profile line" $'work | a |\n# note\nroute = 10.0.0.0/8\nlab | b |\n' \
+    'edit profiles_set_split "$1" work true' \
+    $'work | a |\nsplit = true\n# note\nroute = 10.0.0.0/8\nlab | b |\n'
+  assert_edit "split off: the line keeps its form" "$EDITED" 'edit profiles_set_split "$1" work false' \
+    "${EDITED/split=true/split=false}"
+  assert_edit "split on in a file with CRLF" $'work | a |\r\nsplit = false\r\n' \
+    'edit profiles_set_split "$1" work true' $'work | a |\r\nsplit = true\r\n'
+  assert_edit "split off without a split line" $'work | a |\r\n' \
+    'edit profiles_set_split "$1" work false' $'work | a |\r\nsplit = false\r\n'
+  assert_same "split on when it is on: nothing to change" "$EDITED" 'edit profiles_set_split "$1" work true'
+  assert_edit_error "split with another value" "$EDITED" 'edit profiles_set_split "$1" work yes' \
+    "invalid split 'yes': expected true or false"
+}
+
+test_edit_bytes() {
+  local bytes="" code
+  for ((code = 1; code < 256; code++)); do
+    ((code == 10)) || printf -v bytes '%s\\x%02x' "$bytes" "$code"
+  done
+  printf -v bytes '%b' "$bytes"
+  local LC_ALL=C
+  assert_edit "every byte of a comment is kept" $'work | a |\n# '"$bytes"$'\n\n\n' \
+    "LC_ALL=$UTF8_LOCALE"'; edit profiles_add_route "$1" work 10.0.0.0/8' \
+    $'work | a |\nroute = 10.0.0.0/8\n# '"$bytes"$'\n\n\n'
+
+  # bash drops NUL bytes when it reads a file
+  rm -rf "$EDIT_DIR"
+  mkdir "$EDIT_DIR"
+  printf 'work | a |\n# \0 x\n' >"$EDIT_FILE"
+  cp "$EDIT_FILE" "$TMP/nul"
+  run_case 'profiles_add_route "$1" work 10.0.0.0/8 || printf "%s" "$PROFILES_ERROR"' "" "$EDIT_FILE"
+  assert_eq "a file with a NUL byte: rejected" "$EDIT_FILE holds a NUL byte" "$OUT"
+  assert_eq "a file with a NUL byte: kept" 0 "$(cmp "$EDIT_FILE" "$TMP/nul" >/dev/null; echo $?)"
+}
+
+test_edit_attributes() {
+  local mode
+  for mode in 600 644 660; do
+    run_edit "$EDITED" "chmod $mode"' "$1"; umask 077; edit profiles_add_route "$1" work 192.0.2.10
+      edit profiles_restore "$1"; stat -c %a "$1"'
+    assert_eq "mode $mode is kept by a change and by its undo" "0 changed=1"$'\nchanged=\n'"$mode" "$STATUS $OUT"
+  done
+}
+
+test_edit_symlink() {
+  rm -rf "$EDIT_DIR" "$TMP/dotfiles"
+  mkdir "$EDIT_DIR" "$TMP/dotfiles"
+  printf 'work | a |\n' >"$TMP/dotfiles/real.conf"
+  ln -s ../dotfiles/real.conf "$EDIT_FILE"
+  run_edit_again 'edit profiles_set_split "$1" work true'
+  assert_eq "a symlink: its target is changed" $'0 changed=1 work | a |\nsplit = true\nx' "$STATUS $OUT $TEXT"
+  assert_eq "a symlink stays" ../dotfiles/real.conf "$(readlink "$EDIT_FILE")"
+  run_edit_again 'profiles_set_split "$1" work false; edit profiles_restore "$1"'
+  assert_eq "a symlink: the undo changes its target" $'0 changed= work | a |\nsplit = true\nx' "$STATUS $OUT $TEXT"
+  assert_eq "a symlink stays after the undo" ../dotfiles/real.conf "$(readlink "$EDIT_FILE")"
+  assert_eq "a symlink: no temporary file is left" "profiles.conf real.conf" \
+    "$(ls -A "$EDIT_DIR") $(ls -A "$TMP/dotfiles")"
+
+  rm "$TMP/dotfiles/real.conf"
+  run_case 'profiles_set_split "$1" work true || printf "%s" "$PROFILES_ERROR"' "" "$EDIT_FILE"
+  assert_eq "a symlink to nothing: an error" "$EDIT_FILE: no such file" "$OUT"
+}
+
+test_edit_errors() {
+  assert_edit_error "no such profile" "$EDITED" 'edit profiles_add_route "$1" lab 10.0.0.0/8' \
+    "no profile 'lab' in $EDIT_FILE"
+  assert_edit_error "an empty file" "" 'edit profiles_set_split "$1" work true' "no profile 'work' in $EDIT_FILE"
+  assert_edit_error "an invalid route" "$EDITED" 'edit profiles_add_route "$1" work 10.0.0.1/8' \
+    "$(run_case 'check_route "$1" || printf "%s" "$ROUTE_ERROR"' "" 10.0.0.1/8; printf '%s' "$OUT")"
+  run_edit "$EDITED" 'edit profiles_add_route "$1" work $'"'10.0.0.0/8\nroute = a.example.com'"
+  assert_eq "a route with a newline: rejected" "1 ${EDITED}x" "$STATUS $TEXT"
+  assert_edit_error "an error in the section" $'work | a |\nsplit = maybe\n' \
+    'edit profiles_add_route "$1" work 10.0.0.0/8' "$EDIT_FILE:2: invalid split 'maybe': expected true or false"
+
+  assert_edit_error "a read-only file" "$EDITED" 'chmod 444 "$1"; edit profiles_set_split "$1" work false' \
+    "cannot write $EDIT_FILE: it is read-only"
+  assert_edit_error "an unreadable file" "$EDITED" '
+    chmod 200 "$1"; trap "chmod 600 \"$1\"" EXIT; edit profiles_set_split "$1" work false' \
+    "$EDIT_FILE cannot be read"
+  assert_edit_error "a read-only directory" "$EDITED" '
+    chmod 555 "${1%/*}"; trap "chmod 755 \"${1%/*}\"" EXIT; edit profiles_set_split "$1" work false' \
+    "cannot write $EDIT_FILE: Permission denied"
+
+  rm "$EDIT_FILE"
+  run_case 'profiles_set_split "$1" work true || printf "%s" "$PROFILES_ERROR"' "" "$EDIT_FILE"
+  assert_eq "no file: an error" "$EDIT_FILE: no such file" "$OUT"
+  mkfifo "$EDIT_FILE"
+  run_case 'profiles_set_split "$1" work true || printf "%s" "$PROFILES_ERROR"' "" "$EDIT_FILE"
+  assert_eq "a FIFO: an error, no waiting" "$EDIT_FILE: not a regular file" "$OUT"
+}
+
+test_edit_failures() {
+  local long command
+  # The limit of 1 KiB for a file breaks the write in the middle, as a full disk does
+  printf -v long '%2000s' ""
+  long="$EDITED#${long// /x}"$'\n'
+  assert_edit_error "the write fails in the middle" "$long" '
+    trap "" XFSZ; ulimit -f 1; edit profiles_set_split "$1" work false' \
+    "cannot write $EDIT_FILE: File too large"
+  for command in mktemp cp sync mv; do
+    assert_edit_error "$command fails" "$EDITED" "$command"'() { echo "'"$command"': No space left on device" >&2; return 1; }
+      edit profiles_set_split "$1" work false' "cannot write $EDIT_FILE: No space left on device"
+  done
+  for command in cp sync mv; do
+    run_edit "$EDITED" "$command"'() { kill -KILL $$ $BASHPID; }; edit profiles_set_split "$1" work false'
+    assert_eq "killed at $command: the file is kept" "137 ${EDITED}x" "$STATUS $TEXT"
+  done
+  run_edit "$EDITED" 'trap "" INT TERM HUP
+    sync() { kill -INT $$ $BASHPID; kill -TERM $$ $BASHPID; kill -HUP $$ $BASHPID; command sync "$@"; }
+    edit profiles_set_split "$1" work false'
+  assert_eq "signals the caller ignores do not break the change" \
+    "0 changed=1 ${EDITED/split=true/split=false}x" "$STATUS $OUT $TEXT"
+
+  # An editor saves the file while the change is being written
+  run_edit "$EDITED" 'sync() { printf "lab | b |\n" >"$FILE"; }; FILE="$1"; edit profiles_set_split "$1" work false'
+  assert_eq "the file is changed by an editor meanwhile: an error, the text of the editor is kept" \
+    "1 error $EDIT_FILE was changed by another program and is left as it is lab | b |"$'\nx' "$STATUS $OUT $TEXT"
+  assert_eq "the file is changed by an editor meanwhile: no temporary file is left" profiles.conf \
+    "$(ls -A "$EDIT_DIR")"
+}
+
+test_edit_restore() {
+  local change
+  for change in 'profiles_add_route "$1" work 192.0.2.10' 'profiles_remove_route "$1" work 10.0.0.0/16' \
+    'profiles_set_split "$1" work false'; do
+    run_edit "$EDITED" "$change"'; ! cmp -s "$1" <(printf "%s" "$PROFILES_BEFORE"); edit profiles_restore "$1"'
+    assert_eq "undo of $change" "0 changed= ${EDITED}x" "$STATUS $OUT $TEXT"
+    assert_eq "undo of $change: no temporary file is left" profiles.conf "$(ls -A "$EDIT_DIR")"
+  done
+
+  run_edit "$EDITED" 'profiles_set_split "$1" work false; printf "# mine\n" >>"$1"; edit profiles_restore "$1"'
+  assert_eq "undo after another change: the file is left" \
+    "1 error $EDIT_FILE was changed by another program and is left as it is ${EDITED/split=true/split=false}# mine"$'\nx' \
+    "$STATUS $OUT $TEXT"
+  run_edit "$EDITED" 'profiles_set_split "$1" work false; mv "$1" "$1.old"; profiles_restore "$1" || echo "$PROFILES_ERROR"
+    ls -A "${1%/*}"; mv "$1.old" "$1"'
+  assert_eq "undo after the file is gone: it is not created" \
+    "cannot write $EDIT_FILE: No such file or directory"$'\nprofiles.conf.old' "$OUT"
+  run_edit "$EDITED" 'profiles_set_split "$1" work false; mv() { echo "mv: Input/output error" >&2; return 1; }
+    edit profiles_restore "$1"'
+  assert_eq "undo fails: the changed file stays whole" \
+    "1 error cannot write $EDIT_FILE: Input/output error ${EDITED/split=true/split=false}x" "$STATUS $OUT $TEXT"
+
+  assert_same "undo of a change that changed nothing" "$EDITED" \
+    'profiles_set_split "$1" work true; edit profiles_restore "$1"'
+  run_edit "$EDITED" 'profiles_set_split "$1" work false; profiles_set_split "$1" lab false || edit profiles_restore "$1"'
+  assert_eq "undo of a change that failed: the change before it stays" \
+    "0 changed= ${EDITED/split=true/split=false}x" "$STATUS $OUT $TEXT"
+}
+
+# ────────────────────────────────────────────────────────────────────────────────
 
 test_old_format
 test_old_errors
@@ -399,6 +662,15 @@ test_route_commands
 test_route_hostile
 test_file_hostile
 test_non_ascii
+test_edit_add
+test_edit_remove
+test_edit_split
+test_edit_bytes
+test_edit_attributes
+test_edit_symlink
+test_edit_errors
+test_edit_failures
+test_edit_restore
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 ((failed == 0))

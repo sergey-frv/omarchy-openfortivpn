@@ -1,8 +1,8 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034 # the results are read by the scripts that source this file
 
-# Parser of the profile file ~/.config/openfortivpn-profiles.conf, sourced by install.sh and by every other script
-# that reads the file. Defines functions and constants only.
+# Parser and editor of the profile file ~/.config/openfortivpn-profiles.conf, sourced by install.sh and by every other
+# script that reads or changes the file. Defines functions and constants only.
 #
 #   work | vpn.example.com:443/realm |
 #   split = true
@@ -17,7 +17,7 @@
 # subscript or the caller only after a regex of listed ASCII characters has matched it whole, and nothing from the
 # file is ever executed. bash evaluates subscripts inside (( )): 10.0.0.0/a[$(command)] would run the command.
 #
-# The functions:
+# The functions that read:
 #   profiles_parse             checks the whole file and lists the profiles
 #   profile_settings <name>    reads split and route of one profile, the rest of the file may be invalid
 #   check_route <value>        checks one value of route
@@ -25,6 +25,13 @@
 # the caller and work with and without `set -euo pipefail`. The results are global variables: call the functions in
 # the shell that needs the results, not in a pipeline or a command substitution. After a return of 1 only the
 # variables with the reason and the warnings are meaningful.
+#
+# The functions that change the file, for the user's own shell and not for root, are described before
+# profiles_add_route:
+#   profiles_add_route <file> <profile> <value>
+#   profiles_remove_route <file> <profile> <value>
+#   profiles_set_split <file> <profile> true|false
+#   profiles_restore <file>    undoes the last change
 
 # ASCII letters and digits, listed one by one: in a UTF-8 locale the ranges A-Z, a-z and 0-9 of a bash regex also
 # match letters and digits such as é or ²
@@ -126,13 +133,13 @@ check_route() {
 profiles_setting() {
   if [[ "$2" == route ]]; then
     check_route "$3" || profiles_error "$1" "$ROUTE_ERROR" || return 1
-    PROFILE_ROUTES+=("$3")
+    PROFILE_ROUTES+=("$3") PROFILE_ROUTE_LINES+=("$1")
   elif [[ "$3" != true && "$3" != false ]]; then
     profiles_error "$1" "invalid split '$3': expected true or false"
   elif [[ -n "$PROFILE_SPLIT" ]]; then
     profiles_error "$1" "'split' is set twice in the profile"
   else
-    PROFILE_SPLIT="$3"
+    PROFILE_SPLIT="$3" PROFILE_SPLIT_LINE="$1"
   fi
 }
 
@@ -195,7 +202,7 @@ profiles_parse() {
       "extra arguments '$extra' are ignored; the service takes only host, port and realm"
 
     PROFILES_NAMES+=("$name") PROFILES_HOSTS+=("$host") PROFILES_PORTS+=("$port") PROFILES_REALMS+=("$realm")
-    PROFILE_SPLIT="" PROFILE_ROUTES=()
+    PROFILE_SPLIT="" PROFILE_ROUTES=() PROFILE_ROUTE_LINES=()
   done
 }
 
@@ -203,17 +210,19 @@ profiles_parse() {
 # checked: errors in other sections and in the profile lines do not matter. Every line with a |, also an invalid one,
 # ends the section above it.
 # Returns 0 and sets
-#   PROFILE_FOUND    1 when the file has the section, empty otherwise
-#   PROFILE_SPLIT    true, false, or empty without a split line
-#   PROFILE_ROUTES   the values of the route lines in the order of the file, repeats included, all of them passed
-#                    check_route; they are set whatever PROFILE_SPLIT is
+#   PROFILE_LINE         the number of the profile line, empty when the file does not have the section
+#   PROFILE_SPLIT        true, false, or empty without a split line
+#   PROFILE_SPLIT_LINE   the number of the split line or empty
+#   PROFILE_ROUTES       the values of the route lines in the order of the file, repeats included, all of them passed
+#                        check_route; they are set whatever PROFILE_SPLIT is
+#   PROFILE_ROUTE_LINES  the numbers of the route lines, parallel to PROFILE_ROUTES
 # Returns 1 for an invalid split or route of the profile, or one under a second profile line of the same name, and
 # sets PROFILES_ERROR as profiles_parse does. Any other line in the section is ignored with a message in
 # PROFILES_WARNINGS
 profile_settings() {
   local LC_ALL=C
   local line lineno=0 key section="" # own: the section of the profile, repeated: a second one of the same name
-  PROFILE_FOUND="" PROFILE_SPLIT="" PROFILE_ROUTES=()
+  PROFILE_LINE="" PROFILE_SPLIT="" PROFILE_SPLIT_LINE="" PROFILE_ROUTES=() PROFILE_ROUTE_LINES=()
   PROFILES_WARNINGS=() PROFILES_ERROR=""
 
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -224,9 +233,9 @@ profile_settings() {
       profiles_trim "${line%%|*}"
       if [[ "$TRIMMED" != "$1" ]]; then
         section=""
-      elif [[ -z "$PROFILE_FOUND" ]]; then
+      elif [[ -z "$PROFILE_LINE" ]]; then
         section=own
-        PROFILE_FOUND=1
+        PROFILE_LINE="$lineno"
       else
         section=repeated
       fi
@@ -249,4 +258,165 @@ profile_settings() {
       profiles_setting "$lineno" "$key" "$TRIMMED" || return 1
     fi
   done
+}
+
+# ────────────────────────────────────────────────────────────────────────────────
+#  Changing the file
+# ────────────────────────────────────────────────────────────────────────────────
+
+# profiles_add_route, profiles_remove_route and profiles_set_split change one setting of one profile and keep every
+# other byte of the file, its mode and a symlink that leads to it. profiles_restore undoes the last call of them.
+#
+# They return 0 and set PROFILES_CHANGED to 1, or to empty when the file already was as asked and was not written.
+# They return 1 and set PROFILES_ERROR to a complete message, with the file in it where it matters; the file is then
+# as it was before the call. They print nothing. Only the section of the profile has to be valid; what profile_settings
+# finds in it, PROFILES_WARNINGS included, describes the file before the change.
+#
+# The new text goes to a temporary file in the same directory, .<name>.XXXXXX, which then replaces the file with one
+# rename: a full disk, a failed write or a kill leaves the old file whole. Other hard links to the file keep the old
+# text.
+#
+# The caller
+#   - holds the lock of the profile file from before the change until after profiles_restore;
+#   - ignores INT, TERM and HUP (trap '' INT TERM HUP) over the same time: the commands started here ignore them too;
+#   - calls the change and profiles_restore in one shell: both texts are kept in PROFILES_BEFORE and PROFILES_AFTER.
+
+# profiles_load <file> <profile>: sets PROFILES_BEFORE to the text of the file, PROFILES_LINES to its lines, line n at
+# the index n-1, and the results of profile_settings
+profiles_load() {
+  local -x LC_ALL=C
+  PROFILES_CHANGED="" PROFILES_BEFORE="" PROFILES_AFTER="" PROFILES_LINES=() PROFILES_ERROR=""
+  if [[ ! -e "$1" ]]; then
+    PROFILES_ERROR="$1: no such file"
+  elif [[ ! -f "$1" ]]; then
+    PROFILES_ERROR="$1: not a regular file"
+  elif [[ ! -r "$1" ]]; then
+    PROFILES_ERROR="$1 cannot be read"
+  # Reads to the end of the file, then returns 1. A read error looks the same: profiles_write compares the text with
+  # the file before it replaces the file
+  elif IFS= read -r -d '' PROFILES_BEFORE <"$1"; then
+    PROFILES_ERROR="$1 holds a NUL byte"
+  fi
+  [[ -z "$PROFILES_ERROR" ]] || return 1
+
+  # Not <<<: for a long text it needs space in TMPDIR
+  if ! profile_settings "$2" < <(printf '%s' "$PROFILES_BEFORE"); then
+    PROFILES_ERROR="$1:$PROFILES_ERROR"
+    return 1
+  elif [[ -z "$PROFILE_LINE" ]]; then
+    PROFILES_ERROR="no profile '${2//[[:cntrl:]]/?}' in $1"
+    return 1
+  fi
+  mapfile -t PROFILES_LINES < <(printf '%s\n' "$PROFILES_BEFORE")
+}
+
+# profiles_write <file> <old text> <new text>: replaces the file if it still holds the old text
+profiles_write() {
+  local -x LC_ALL=C
+  local reason
+  # A subshell: its EXIT trap removes the temporary file and leaves the traps of the caller alone
+  reason="$(
+    exec 2>&1
+    path="$(realpath -e -- "$1")" || { printf '%s' "$path"; exit 1; }
+    [[ -w "$path" ]] || { echo "it is read-only"; exit 1; }
+    tmp="$(mktemp -- "${path%/*}/.${path##*/}.XXXXXX")" || { printf '%s' "$tmp"; exit 1; }
+    trap 'rm -f -- "$tmp"' EXIT
+    cp --attributes-only --preserve=mode,ownership -- "$path" "$tmp" || exit 1
+    printf '%s' "$3" >"$tmp" || exit 1
+    sync -- "$tmp" || exit 1
+    # shortcut: an editor that saves between cmp and mv loses its text, a few milliseconds; mv --exchange and a look
+    # at the replaced file would close the gap
+    printf '%s' "$2" | cmp -s -- - "$path" || exit 2
+    mv -fT -- "$tmp" "$path" || exit 1
+  )" && return 0
+  if (($? == 2)); then
+    PROFILES_ERROR="$1 was changed by another program and is left as it is"
+  else
+    PROFILES_ERROR="cannot write $1: ${reason##*: }"
+  fi
+  return 1
+}
+
+# profiles_save <file>: writes PROFILES_LINES
+profiles_save() {
+  local IFS=$'\n'
+  PROFILES_AFTER="${PROFILES_LINES[*]}"
+  profiles_write "$1" "$PROFILES_BEFORE" "$PROFILES_AFTER" || return 1
+  PROFILES_CHANGED=1
+}
+
+# profiles_insert <line number> <text>: adds a line to PROFILES_LINES after the given one, with the same line end.
+# The new line shares the element of the array with the line above it, so the numbers of the others stay
+profiles_insert() {
+  local index=$(($1 - 1)) cr=""
+  [[ "${PROFILES_LINES[index]}" != *$'\r' ]] || cr=$'\r'
+  PROFILES_LINES[index]+=$'\n'"$2$cr"
+}
+
+# profiles_add_route <file> <profile> <value>: adds a route line after the last split or route line of the profile,
+# or after the profile line. Nothing changes when the profile has the value. The value must pass check_route
+profiles_add_route() {
+  local line last
+  profiles_load "$1" "$2" || return 1
+  if ! check_route "$3"; then
+    PROFILES_ERROR="${ROUTE_ERROR//[[:cntrl:]]/?}"
+    return 1
+  fi
+  for line in "${PROFILE_ROUTES[@]}"; do
+    [[ "$line" != "$3" ]] || return 0
+  done
+
+  last="$PROFILE_LINE"
+  for line in "${PROFILE_SPLIT_LINE:-0}" "${PROFILE_ROUTE_LINES[@]}"; do
+    ((line <= last)) || last="$line"
+  done
+  profiles_insert "$last" "route = $3"
+  profiles_save "$1"
+}
+
+# profiles_remove_route <file> <profile> <value>: removes every route line of the profile with this value. An error
+# when there is none
+profiles_remove_route() {
+  local i found=""
+  profiles_load "$1" "$2" || return 1
+  for i in "${!PROFILE_ROUTES[@]}"; do
+    [[ "${PROFILE_ROUTES[i]}" == "$3" ]] || continue
+    unset "PROFILES_LINES[PROFILE_ROUTE_LINES[i] - 1]"
+    found=1
+  done
+  if [[ -z "$found" ]]; then
+    PROFILES_ERROR="'${3//[[:cntrl:]]/?}' is not in the routes of the profile '$2'"
+    return 1
+  fi
+  profiles_save "$1"
+}
+
+# profiles_set_split <file> <profile> true|false: changes the split line of the profile, or adds one after the
+# profile line. Nothing changes when the profile has the value
+profiles_set_split() {
+  local index
+  profiles_load "$1" "$2" || return 1
+  if [[ "$3" != true && "$3" != false ]]; then
+    PROFILES_ERROR="invalid split '${3//[[:cntrl:]]/?}': expected true or false"
+    return 1
+  fi
+  [[ "$PROFILE_SPLIT" != "$3" ]] || return 0
+
+  if [[ -n "$PROFILE_SPLIT" ]]; then
+    # The line is checked: besides the value it holds only split, = and whitespace
+    index=$((PROFILE_SPLIT_LINE - 1))
+    PROFILES_LINES[index]="${PROFILES_LINES[index]/"$PROFILE_SPLIT"/"$3"}"
+  else
+    profiles_insert "$PROFILE_LINE" "split = $3"
+  fi
+  profiles_save "$1"
+}
+
+# profiles_restore <file>: puts back the text from before the last change. Returns 0 and empties PROFILES_CHANGED; does
+# nothing when PROFILES_CHANGED is empty. Returns 1 with PROFILES_ERROR when the file no longer holds what the change
+# wrote, or cannot be written: the file is then left as it is
+profiles_restore() {
+  [[ -n "${PROFILES_CHANGED:-}" ]] || return 0
+  profiles_write "$1" "$PROFILES_AFTER" "$PROFILES_BEFORE" || return 1
+  PROFILES_CHANGED=""
 }
