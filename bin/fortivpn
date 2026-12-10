@@ -9,6 +9,9 @@
 # `routes` and `split` change the split tunnel list of a profile in ~/.config/openfortivpn-profiles.conf. For a tunnel
 # that is up, openfortivpn-split@<profile>.service then applies the file as root; when that fails, the change of the
 # file is undone.
+#
+# `check` asks the DNS servers of the VPN for a name and connects to it through ppp0, whatever the routes are. It
+# changes nothing.
 
 set -euo pipefail
 
@@ -830,11 +833,12 @@ change_profile() {
   fi
 }
 
-# route_value <text>: sets VALUE to the form of the profile file: in lower case, of a URL only the host
+# route_value <text>: sets VALUE to the form of the profile file: in lower case, of a URL only the host. URL_PORT is the
+# port of the URL as it stands there, empty without one
 route_value() {
   # Lower case in ASCII only: in a UTF-8 locale the Kelvin sign would become a k
   local LC_ALL=C
-  VALUE="${1,,}"
+  VALUE="${1,,}" URL_PORT=""
   [[ "$VALUE" == *://* ]] || return 0
   VALUE="${VALUE#*://}"
   # Browsers take \ for /
@@ -842,6 +846,7 @@ route_value() {
   # Login and password may hold an @, a host may not
   VALUE="${VALUE##*@}"
   [[ "$VALUE" != "["* ]] || error "IPv6 is not supported"
+  [[ "$VALUE" != *:* ]] || URL_PORT="${VALUE#*:}"
   VALUE="${VALUE%%:*}"
 }
 
@@ -964,6 +969,199 @@ cmd_split() {
   print_effect "$PROFILE"
 }
 
+# ────────────────────────────────────────────────────────────────────────────────
+#  Checking an address through the VPN
+# ────────────────────────────────────────────────────────────────────────────────
+
+# `check` prints a result on stdout and exits with 0 when the address accepts a TCP connection through the VPN, with 1
+# when it does not; stderr then holds only warnings. Without a result it exits with 1 and one line with the reason in
+# stderr, and stdout is empty.
+
+CHECK_ADDRESSES=4 # of a name are tried, one after another
+
+# check_target <text>: sets HOST, its ROUTE_KIND and PORT. The text may hold a password, a path or a query: no message
+# repeats any of it and no program gets more than the host and the port
+check_target() {
+  local LC_ALL=C text="$1" port=443
+  local expected="Expected a name such as git.example.com or an IPv4 address, with :port if needed, or a URL"
+  if [[ "$text" != *://* ]]; then
+    # Only a URL has more than a host and a port: 10.0.0.0/16 is not an address
+    [[ "$text" != *[/?#\\@]* ]] || error "$expected"
+    [[ "$text" != *:*:* || "$text" == *[!][0-9A-Fa-f:.]* ]] || error "IPv6 is not supported"
+    text="tcp://$text"
+  elif [[ "${text,,}" == http://* ]]; then
+    port=80
+  fi
+
+  route_value "$text"
+  HOST="$VALUE"
+  if ! check_route "$HOST"; then
+    [[ "$ROUTE_ERROR" != *" reserved range "* ]] || error "The address ${ROUTE_ERROR##*: }"
+    error "$expected"
+  fi
+  PORT="${URL_PORT:-$port}"
+  if [[ ! "$PORT" =~ ^0*[0-9]{1,5}$ ]] || ((10#$PORT < 1 || 10#$PORT > 65535)); then
+    error "The port must be from 1 to 65535"
+  fi
+  PORT=$((10#$PORT))
+}
+
+# through_vpn <address> [from <address>]: whether the route of the address is through ppp0 now
+through_vpn() {
+  [[ "$(ip -4 route get "$@" 2>/dev/null)" == *" dev ppp0 "* ]]
+}
+
+# require_tunnel: ends the command unless ppp0 still has TUNNEL_IP, the address it had when the check began
+require_tunnel() {
+  [[ "$(tunnel_ip)" == "$TUNNEL_IP" ]] || error "The VPN went down during the check"
+}
+
+# ask_dns <server> <A|AAAA>: asks for the records of HOST. Sets DNS_STATUS to the status of the answer, TIMEOUT without
+# one, and ANSWER to the records. Takes at most 4 s.
+# The query must not leave through another interface. dig sends it from the address of ppp0: without the interface the
+# kernel refuses that address, and the route is checked for the same address.
+# shortcut: dig cannot bind to the interface itself. A route that moves away from a ppp0 that stays up, in the
+# milliseconds between the check and the query, is not noticed; use an option of dig for that when it gets one
+ask_dns() {
+  local line type data
+  require_tunnel
+  through_vpn "$1" from "$TUNNEL_IP" ||
+    error "The VPN DNS server $1 is not reached through ppp0, the query was not sent"
+  DNS_STATUS=TIMEOUT ANSWER=()
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^\;\;\ -\>\>HEADER\<\<-.*\ status:\ ([A-Z0-9]+), ]]; then
+      DNS_STATUS="${BASH_REMATCH[1]}"
+    elif [[ "$line" != ";"* ]]; then
+      read -r _ _ _ type data <<<"$line"
+      [[ "$type" != "$2" ]] || ANSWER+=("$data")
+    fi
+  done < <(LC_ALL=C timeout 4 dig -r -b "$TUNNEL_IP" "@$1" +time=2 +tries=1 +noall +comments +answer \
+    -q "$HOST" -t "$2" 2>/dev/null)
+}
+
+# resolve_host: sets SERVERS to the IPv4 DNS servers of the VPN, HOST_STATUS to the status of their answer for HOST and
+# ADDRESSES to its addresses as they are; HAS_IPV6 is 1 when it has IPv6 addresses too. The next server is asked only
+# when one does not know: NXDOMAIN is an answer
+resolve_host() {
+  local server output
+  local -a words
+  command -v dig >/dev/null || error "dig is missing, install the package bind"
+  output="$(resolvectl dns ppp0 2>/dev/null)" || true
+  # "Link 7 (ppp0): <server> <server>", broken at 80 characters
+  read -r -d '' -a words <<<"${output#*):}" || true
+  for server in "${words[@]}"; do
+    ! check_route "$server" || [[ "$ROUTE_KIND" != address ]] || SERVERS+=("$server")
+  done
+  ((${#SERVERS[@]} > 0)) || error "The VPN has no IPv4 DNS server to ask for the name"
+
+  HOST_STATUS=TIMEOUT
+  for server in "${SERVERS[@]}"; do
+    ask_dns "$server" A
+    [[ "$DNS_STATUS" == TIMEOUT ]] || HOST_STATUS="$DNS_STATUS"
+    [[ "$DNS_STATUS" != NOERROR && "$DNS_STATUS" != NXDOMAIN ]] || break
+  done
+  ADDRESSES=("${ANSWER[@]}")
+
+  if [[ "$HOST_STATUS" == NOERROR ]]; then
+    ask_dns "$server" AAAA
+    ((${#ANSWER[@]} == 0)) || HAS_IPV6=1
+  fi
+}
+
+# try_tcp <address>: whether the address accepts a TCP connection to PORT, with nothing sent over it. Sets TCP_ERROR
+# otherwise. The socket is bound to ppp0, so the routes do not matter. Takes at most 6 s.
+# curl would keep the connection open until the server closes it; the unknown telnet option ends it, with code 48, so
+# the sign of success is the time of the connection
+try_tcp() {
+  local output rc=0
+  output="$(LC_ALL=C curl -qsSv --interface 'if!ppp0' --noproxy '*' --connect-timeout 5 --max-time 6 -t NONE=1 \
+    -o /dev/null -w '\ntime_connect=%{time_connect}\n' "telnet://$1:$PORT" </dev/null 2>&1)" || rc=$?
+  [[ ! "$output" =~ time_connect=[0-9.]*[1-9] ]] || return 0
+  TCP_ERROR="curl exit status $rc"
+  if ((rc == 28)); then
+    TCP_ERROR="Connection timed out"
+  elif [[ "$output" =~ \ port\ [0-9]+\ failed:\ ([^$'\n']+) ]]; then
+    # The reason of connect(): curl itself calls a refused connection and an unreachable host the same
+    TCP_ERROR="${BASH_REMATCH[1]}"
+  fi
+  return 1
+}
+
+cmd_check() {
+  local unit state address path="" connected=""
+  local -a usable=()
+  parse_args --json -- "$@"
+  [[ -z "${OPT_PROFILE+set}" ]] || error "Unknown option '--profile'"
+  ((${#ARGS[@]} == 1)) || error "Usage: fortivpn check <name, IPv4 address, host:port or URL> [--json]"
+  load_profiles_lib
+  check_target "${ARGS[0]}"
+
+  read -r unit state <<<"$(current_instance)"
+  TUNNEL_IP="$(tunnel_ip)"
+  [[ "$state" == active && -n "$TUNNEL_IP" ]] || error "VPN is not connected"
+
+  SERVERS=() HOST_STATUS="" ADDRESSES=() HAS_IPV6="" TCP_ERROR="No address to connect to"
+  if [[ "$ROUTE_KIND" == address ]]; then
+    usable=("$HOST")
+  else
+    resolve_host
+    for address in "${ADDRESSES[@]}"; do
+      # An answer such as 127.0.0.1 is not an address in the VPN
+      ! check_route "$address" || usable+=("$address")
+    done
+  fi
+
+  # Where an application goes that is not bound to ppp0
+  for address in "${usable[@]}"; do
+    path=vpn
+    through_vpn "$address" || { path=direct; break; }
+  done
+  # Keeps the last address it tried
+  address=""
+  for address in "${usable[@]:0:CHECK_ADDRESSES}"; do
+    if try_tcp "$address"; then
+      connected=1 TCP_ERROR=""
+      break
+    fi
+  done
+  # Without ppp0 the connections fail and the routes are others
+  require_tunnel
+
+  [[ -z "$HAS_IPV6" ]] || printf 'Warning: %s\n' \
+    "$HOST also has IPv6 addresses: applications may use them, and then they bypass the VPN" >&2
+  if [[ -n "$OPT_JSON" ]]; then
+    jq -nc --arg host "$HOST" --argjson port "$PORT" --arg status "$HOST_STATUS" --arg servers "${SERVERS[*]}" \
+      --arg addresses "${ADDRESSES[*]}" --arg address "$address" --arg error "$TCP_ERROR" --arg path "$path" '
+      def nullable: if . == "" then null else . end;
+      def words: split(" ") | map(select(. != ""));
+      {target: "\($host):\($port)", host: $host, port: $port,
+       dns: {status: ($status | nullable), servers: ($servers | words), addresses: ($addresses | words)},
+       tcp: {ok: ($error == ""), address: ($address | nullable), error: ($error | nullable)},
+       path: ($path | nullable)}'
+  else
+    info "$HOST:$PORT"
+    case "$HOST_STATUS" in
+    "") ;;
+    TIMEOUT) printf 'DNS of the VPN: no answer\n' ;;
+    NOERROR) printf 'DNS of the VPN: NOERROR, %s\n' "${ADDRESSES[*]:-no IPv4 address}" ;;
+    *) printf 'DNS of the VPN: %s\n' "$HOST_STATUS" ;;
+    esac
+    if [[ -n "$connected" ]]; then
+      printf 'TCP through the VPN: connected to %s\n' "$address"
+    elif [[ -n "$address" ]]; then
+      printf 'TCP through the VPN: %s: %s\n' "$address" "$TCP_ERROR"
+    fi
+    case "$path" in
+    vpn) printf 'Route now: through the VPN\n' ;;
+    direct)
+      printf 'Route now: direct, not through the VPN\n'
+      printf 'Add it to the list: fortivpn routes add --profile %s %s\n' "$(profile_of "$unit")" "$HOST"
+      ;;
+    esac
+  fi
+  [[ -n "$connected" ]] || exit 1
+}
+
 usage() {
   cat <<EOF
 Usage: $(basename "$0") <command> [args]
@@ -980,6 +1178,11 @@ Commands:
   toggle              Disconnect when up or connecting, otherwise \`up --last\`
   status [--json]     Show the state: down, connecting, up or failed
   log [profile]       Show the journal of the profile, or of the current or last tunnel
+  check <name, IPv4 address, host:port or URL> [--json]
+                      Ask the DNS servers of the VPN for the name and connect to it through the
+                      VPN, whatever the list says; also show whether its route is through the
+                      VPN now. The port is 443 unless given; of a URL only the host and the
+                      port are used
   routes list [--json]
                       Show the split tunnel list of a profile
   routes add <name, IPv4 address, subnet or URL>
@@ -1022,6 +1225,7 @@ down) cmd_down ;;
 toggle) cmd_toggle ;;
 status) cmd_status "$@" ;;
 log) cmd_log "$@" ;;
+check) cmd_check "$@" ;;
 routes) cmd_routes "$@" ;;
 split) cmd_split "$@" ;;
 -h | --help | help) usage ;;

@@ -2512,6 +2512,402 @@ test_usage_split() {
 }
 
 # ────────────────────────────────────────────────────────────────────────────────
+#  Checking an address through the VPN
+# ────────────────────────────────────────────────────────────────────────────────
+
+# check_setup: the machine of cli_setup with the profile lab connected, two DNS servers of the VPN and stubs for the
+# network. Where the packets really go is checked in split-netns.test.sh. The stubs write their arguments to the file
+# calls and read these files:
+#   ppp0                the address of the tunnel, no file without the interface
+#   direct              the addresses whose route is not through ppp0, one per line
+#   dns/<server>/<name>.<A|AAAA>    the status and the records of the answer, no file: the server is silent
+#   tcp/<address>       ok, held (the connection stays open until --max-time), or the error of connect(); no file: a
+#                       timeout
+#   on-<dig|curl>       is executed before the answer
+check_setup() {
+  cli_setup
+  tunnel_lab
+  mkdir -p "$SCRIPT_DIR"/{tcp,dns/10.0.0.53,dns/10.0.0.54}
+  : >"$SCRIPT_DIR/direct"
+  echo 192.0.2.99 >"$SCRIPT_DIR/ppp0"
+  write_stub "$SCRIPT_DIR/cli/ip" <<'STUB'
+printf '%s\n' "ip $*" >>"$SCRIPT_DIR/calls"
+address="$(cat "$SCRIPT_DIR/ppp0" 2>/dev/null)"
+case "$*" in
+"-j -4 addr show dev ppp0")
+  [[ -n "$address" ]] || exit 1
+  printf '[{"addr_info":[{"local":"%s"}]}]' "$address"
+  ;;
+"-4 route get "*)
+  [[ $# == 4 || "$5 $6" == "from $address" ]] || { echo "RTNETLINK answers: Network is unreachable" >&2; exit 2; }
+  if [[ -z "$address" ]] || grep -Fqx "$4" "$SCRIPT_DIR/direct"; then
+    printf '%s via 198.51.100.1 dev eth0 src 198.51.100.2 uid 1000 \n    cache \n' "$4"
+  else
+    printf '%s dev ppp0 src %s uid 1000 \n    cache \n' "$4" "$address"
+  fi
+  ;;
+*) printf '%s\n' "ip $*" >>"$SCRIPT_DIR/refused" ;;
+esac
+STUB
+  write_stub "$SCRIPT_DIR/cli/resolvectl" <<'STUB'
+[[ "$*" == "dns ppp0" ]] || printf '%s\n' "resolvectl $*" >>"$SCRIPT_DIR/refused"
+echo "Link 7 (ppp0): ${DNS-10.0.0.53
+                     10.0.0.54}"
+STUB
+  write_stub "$SCRIPT_DIR/cli/dig" <<'STUB'
+printf '%s\n' "dig $*" >>"$SCRIPT_DIR/calls"
+[[ ! -e "$SCRIPT_DIR/on-dig" ]] || source "$SCRIPT_DIR/on-dig"
+[[ "$*" =~ ^-r\ -b\ 192\.0\.2\.99\ @([0-9.]+)\ \+time=2\ \+tries=1\ \+noall\ \+comments\ \+answer\ -q\ ([a-z0-9.-]+)\ -t\ (A|AAAA)$ ]] ||
+  printf '%s\n' "dig $*" >>"$SCRIPT_DIR/refused"
+server="${BASH_REMATCH[1]}" name="${BASH_REMATCH[2]}" type="${BASH_REMATCH[3]}"
+if ! { read -r status; mapfile -t records; } 2>/dev/null <"$SCRIPT_DIR/dns/$server/$name.$type"; then
+  printf ';; communications error to %s#53: timed out\n;; no servers could be reached\n' "$server"
+  exit 9
+fi
+printf ';; Got answer:\n;; ->>HEADER<<- opcode: QUERY, status: %s, id: 4242\n' "$status"
+printf ';; flags: qr rd ra; QUERY: 1, ANSWER: 2, AUTHORITY: 0, ADDITIONAL: 1\n\n;; ANSWER SECTION:\n'
+((${#records[@]} == 0)) || printf '%s.\t60\tIN\tCNAME\talias.example.com.\n' "$name"
+for record in "${records[@]}"; do printf 'alias.example.com.\t60\tIN\t%s\t%s\n' "$type" "$record"; done
+STUB
+  write_stub "$SCRIPT_DIR/cli/curl" <<'STUB'
+printf '%s\n' "curl $*" >>"$SCRIPT_DIR/calls"
+[[ ! -e "$SCRIPT_DIR/on-curl" ]] || source "$SCRIPT_DIR/on-curl"
+[[ "$1" == -q* && "$LC_ALL" == C && " $* " == *" --interface if!ppp0 --noproxy * --connect-timeout 5 --max-time 6 -t NONE=1 "* &&
+  "${*: -1}" =~ ^telnet://([0-9.]+):[0-9]+$ ]] || printf '%s\n' "curl $*" >>"$SCRIPT_DIR/refused"
+address="${BASH_REMATCH[1]}" format=""
+while (($#)); do [[ "$1" != -w ]] || format="$2"; shift; done
+result() { printf "${format//'%{time_connect}'/%s}" "$1"; exit "$2"; }
+echo "*   Trying $address:443..." >&2
+[[ -e "$SCRIPT_DIR/ppp0" ]] || {
+  echo "* Could not bind to interface 'ppp0' with errno 19: No such device" >&2
+  echo "* connect to $address port 443 from  port 0 failed: Success" >&2
+  result 0.000000 45
+}
+answer="$(cat "$SCRIPT_DIR/tcp/$address" 2>/dev/null)"
+case "$answer" in
+ok)
+  echo "curl: (48) Unknown telnet option NONE=1" >&2
+  result 0.000064 48
+  ;;
+held) result 0.000064 28 ;;
+"")
+  echo "* Connection timed out after 5001 milliseconds" >&2
+  result 0.000000 28
+  ;;
+*)
+  echo "* connect to $address port 443 from 192.0.2.99 port 42914 failed: $answer" >&2
+  echo "curl: (7) Failed to connect to $address:443 after 1 ms: Could not connect to server" >&2
+  result 0.000000 7
+  ;;
+esac
+STUB
+}
+
+# answer <name> <status> [IPv4 address]...: the answer of the first DNS server
+answer() {
+  printf '%s\n' "${@:2}" >"$SCRIPT_DIR/dns/10.0.0.53/$1.A"
+  echo "$2" >"$SCRIPT_DIR/dns/10.0.0.53/$1.AAAA"
+}
+
+# check <argument>...: runs fortivpn check, sets CALLS to all calls and SENT to those that send packets. No check may
+# change the profile file or start a unit
+check() {
+  : >"$SCRIPT_DIR/calls"
+  cli check "$@"
+  CALLS="$(<"$SCRIPT_DIR/calls")"
+  SENT="$(grep -v '^ip ' <<<"$CALLS")"
+  [[ "$FILE|$LOG" == "$CLI_PROFILES|" ]] || fail "check changes no file and starts no unit" "$FILE" "$LOG"
+}
+
+# check_fails <name> <reason>: the last check failed without a result
+check_fails() { assert_eq "$1: exits 1 with one reason, no result" "1  Error: $2" "$STATUS $OUT $ERR"; }
+
+CHECK_EXPECTED="Expected a name such as git.example.com or an IPv4 address, with :port if needed, or a URL"
+
+test_check_target() {
+  local input host port
+  check_setup
+  answer git.example.com NOERROR 10.2.0.10
+  echo ok | tee "$SCRIPT_DIR/tcp/10.2.0.10" >"$SCRIPT_DIR/tcp/192.0.2.10"
+  while read -r input host port; do
+    check --json "$input"
+    assert_eq "check $input: the target" "0 $host:$port $host $port" \
+      "$STATUS$ERR $(jq -r '"\(.target) \(.host) \(.port)"' <<<"$OUT")"
+    assert_contains "check $input: connects to the port" "10:$port" "$SENT"
+    assert_not_contains "check $input: login, path and query reach no program and no output" secret "$CALLS$OUT$ERR"
+    check "$input"
+    assert_not_contains "check $input as text: login, path and query are not printed" secret "$CALLS$OUT$ERR"
+  done <<'END'
+git.example.com git.example.com 443
+Git.Example.COM git.example.com 443
+git.example.com:8443 git.example.com 8443
+git.example.com:0022 git.example.com 22
+192.0.2.10 192.0.2.10 443
+192.0.2.10:22 192.0.2.10 22
+https://git.example.com git.example.com 443
+http://git.example.com/secret git.example.com 80
+HTTP://192.0.2.10 192.0.2.10 80
+http://git.example.com:8080?secret git.example.com 8080
+https://git.example.com:/#secret git.example.com 443
+https://user:secret@git.example.com:8443/secret/b?token=secret#secret git.example.com 8443
+https://secret:80@git.example.com/?next=https://x@other.example.com git.example.com 443
+https://git.example.com\@other.example.com/ git.example.com 443
+ssh://secret@git.example.com:22/repo git.example.com 22
+END
+
+  while IFS='|' read -r input host; do
+    check --json "$input"
+    check_fails "check $input" "$host"
+    assert_eq "check $input: nothing is sent" "" "$SENT"
+  done <<END
+|$CHECK_EXPECTED
+intranet|$CHECK_EXPECTED
+*.example.com|$CHECK_EXPECTED
+10.0.0.0/16|$CHECK_EXPECTED
+10.0.0.256|$CHECK_EXPECTED
+git.example.com/secret|$CHECK_EXPECTED
+user:secret@git.example.com|$CHECK_EXPECTED
+https://secret|$CHECK_EXPECTED
+https://user:sec/ret@git.example.com/|$CHECK_EXPECTED
+https://|$CHECK_EXPECTED
+git.example.com secret|$CHECK_EXPECTED
+10.0.0.0/a[\$(touch /tmp/x)]|$CHECK_EXPECTED
+git.example.com:443:1|The port must be from 1 to 65535
+git.example.com:secret|The port must be from 1 to 65535
+git.example.com:0|The port must be from 1 to 65535
+git.example.com:65536|The port must be from 1 to 65535
+git.example.com:99999999999999999999|The port must be from 1 to 65535
+git.example.com:a[\$(id)]|The port must be from 1 to 65535
+127.0.0.1|The address overlaps the reserved range 127.0.0.0/8
+http://169.254.1.1/secret|The address overlaps the reserved range 169.254.0.0/16
+2001:db8::1|IPv6 is not supported
+[2001:db8::1]:443|IPv6 is not supported
+https://user:secret@[2001:db8::1]/|IPv6 is not supported
+END
+
+  STUB_ENV=(LC_ALL="$UTF8_LOCALE")
+  check $'wor\xe2\x84\xaa.example.com'
+  check_fails "a letter that becomes ASCII in lower case" "$CHECK_EXPECTED"
+  check $'git.example.com:4\xc2\xb2'
+  check_fails "a digit outside ASCII in the port" "The port must be from 1 to 65535"
+  check git.example.com
+  assert_eq "check works in a UTF-8 locale" 0 "$STATUS"
+}
+
+test_check_arguments() {
+  local usage="Usage: fortivpn check <name, IPv4 address, host:port or URL> [--json]"
+  check_setup
+  check
+  check_fails "check without an address" "$usage"
+  check a.example.com b.example.com
+  check_fails "check with two addresses" "$usage"
+  check --force a.example.com
+  check_fails "check with an unknown option" "Unknown option '--force'"
+  check --profile lab a.example.com
+  check_fails "check has no profile: it uses the tunnel that is up" "Unknown option '--profile'"
+  check --json -- --json
+  check_fails "a value after -- is not an option" "$CHECK_EXPECTED"
+  run_case usage
+  assert_contains "the help names check" "check <name, IPv4 address, host:port or URL>" "$OUT"
+}
+
+# In the result tests git.example.com is the name that is asked for
+check_git() { check --json git.example.com; }
+
+test_check_result() {
+  local start='{"target":"git.example.com:443","host":"git.example.com","port":443,"dns":'
+  local servers='"servers":["10.0.0.53","10.0.0.54"]'
+  local dig="dig -r -b 192.0.2.99 @10.0.0.53 +time=2 +tries=1 +noall +comments +answer -q git.example.com -t"
+  check_setup
+  answer git.example.com NOERROR 10.2.0.10
+  echo ok >"$SCRIPT_DIR/tcp/10.2.0.10"
+
+  # The stub ends with code 48 and a non-zero time_connect, as the real curl does
+  check_git
+  assert_eq "check, through the VPN" "0 $start"'{"status":"NOERROR",'"$servers"',"addresses":["10.2.0.10"]},"tcp":{"ok":true,"address":"10.2.0.10","error":null},"path":"vpn"}' \
+    "$STATUS $OUT$ERR"
+  assert_eq "check: asks from the address of the tunnel" "$dig A"$'\n'"$dig AAAA" "$(grep ^dig <<<"$SENT")"
+  assert_eq "check: one connection" 1 "$(grep -c ^curl <<<"$SENT")"
+  check git.example.com
+  assert_eq "check as text, through the VPN" "0 git.example.com:443
+DNS of the VPN: NOERROR, 10.2.0.10
+TCP through the VPN: connected to 10.2.0.10
+Route now: through the VPN" "$STATUS $OUT$ERR"
+
+  echo 10.2.0.10 >"$SCRIPT_DIR/direct"
+  check_git
+  assert_eq "check, an address outside the list: the path is direct" "0 true direct" \
+    "$STATUS$ERR $(jq -r '"\(.tcp.ok) \(.path)"' <<<"$OUT")"
+  check git.example.com
+  assert_eq "check as text, direct: names the command that adds it" "0 git.example.com:443
+DNS of the VPN: NOERROR, 10.2.0.10
+TCP through the VPN: connected to 10.2.0.10
+Route now: direct, not through the VPN
+Add it to the list: fortivpn routes add --profile lab git.example.com" "$STATUS $OUT$ERR"
+
+  # An address needs no DNS
+  check --json 10.2.0.10:22
+  assert_eq "check of an address" '0 {"target":"10.2.0.10:22","host":"10.2.0.10","port":22,"dns":{"status":null,"servers":[],"addresses":[]},"tcp":{"ok":true,"address":"10.2.0.10","error":null},"path":"direct"}' "$STATUS $OUT$ERR"
+  assert_not_contains "check of an address: no DNS query" dig "$SENT"
+  check 10.2.0.10:22
+  assert_eq "check of an address as text" "0 10.2.0.10:22
+TCP through the VPN: connected to 10.2.0.10
+Route now: direct, not through the VPN
+Add it to the list: fortivpn routes add --profile lab 10.2.0.10" "$STATUS $OUT$ERR"
+  : >"$SCRIPT_DIR/direct"
+
+  echo "Connection refused" >"$SCRIPT_DIR/tcp/10.2.0.10"
+  check_git
+  assert_eq "check, the connection is refused" "1 $start"'{"status":"NOERROR",'"$servers"',"addresses":["10.2.0.10"]},"tcp":{"ok":false,"address":"10.2.0.10","error":"Connection refused"},"path":"vpn"}' \
+    "$STATUS $OUT$ERR"
+  check git.example.com
+  assert_eq "check as text, the connection is refused" \
+    "1 TCP through the VPN: 10.2.0.10: Connection refused" "$STATUS $(sed -n 3p <<<"$OUT")"
+  # A curl that accepts the unknown option
+  echo held >"$SCRIPT_DIR/tcp/10.2.0.10"
+  check_git
+  assert_eq "check, curl holds the connection open: success" "0 true" "$STATUS$ERR $(jq -r .tcp.ok <<<"$OUT")"
+  rm "$SCRIPT_DIR/tcp/10.2.0.10"
+  check_git
+  assert_eq "check, the connection times out" "1 10.2.0.10 Connection timed out" \
+    "$STATUS$ERR $(jq -r '"\(.tcp.address) \(.tcp.error)"' <<<"$OUT")"
+}
+
+test_check_dns() {
+  local empty='"servers":["10.0.0.53","10.0.0.54"],"addresses":[]},"tcp":{"ok":false,"address":null,"error":"No address to connect to"},"path":null}'
+  check_setup
+  answer git.example.com NXDOMAIN
+  check_git
+  assert_eq "check, NXDOMAIN" \
+    '1 {"target":"git.example.com:443","host":"git.example.com","port":443,"dns":{"status":"NXDOMAIN",'"$empty" "$STATUS $OUT$ERR"
+  assert_eq "check, NXDOMAIN: an answer, the second server is not asked, nothing is connected" 1 "$(wc -l <<<"$SENT")"
+  check git.example.com
+  assert_eq "check as text, NXDOMAIN" $'1 git.example.com:443\nDNS of the VPN: NXDOMAIN' "$STATUS $OUT$ERR"
+
+  answer git.example.com NOERROR
+  check_git
+  assert_contains "check, a name without an address" '"dns":{"status":"NOERROR",'"$empty" "$OUT"
+  check git.example.com
+  assert_eq "check as text, a name without an address" \
+    $'1 git.example.com:443\nDNS of the VPN: NOERROR, no IPv4 address' "$STATUS $OUT$ERR"
+  printf '%s\n' NOERROR 2001:db8::1 >"$SCRIPT_DIR/dns/10.0.0.53/git.example.com.AAAA"
+  check_git
+  assert_eq "check, only an IPv6 address: a warning, code 1" "1 Warning: git.example.com also has IPv6 addresses: \
+applications may use them, and then they bypass the VPN" "$STATUS $ERR"
+  assert_contains "check, only an IPv6 address: it is not in the result" '"addresses":[]' "$OUT"
+
+  # Silent servers
+  rm "$SCRIPT_DIR"/dns/*/*
+  check_git
+  assert_contains "check, DNS is silent" '"dns":{"status":"TIMEOUT",'"$empty" "$OUT"
+  assert_eq "check, DNS is silent: exits 1 after both servers" "1 10.0.0.53 10.0.0.54 " \
+    "$STATUS$ERR $(grep -o '@[0-9.]*' <<<"$SENT" | tr -d @ | tr '\n' ' ')"
+  check git.example.com
+  assert_eq "check as text, DNS is silent" $'1 git.example.com:443\nDNS of the VPN: no answer' "$STATUS $OUT$ERR"
+  printf '%s\n' NOERROR 10.2.0.10 >"$SCRIPT_DIR/dns/10.0.0.54/git.example.com.A"
+  echo ok >"$SCRIPT_DIR/tcp/10.2.0.10"
+  check_git
+  assert_eq "check, the second DNS server answers" "0 NOERROR 10.2.0.10" \
+    "$STATUS$ERR $(jq -r '"\(.dns.status) \(.dns.addresses[])"' <<<"$OUT")"
+  echo SERVFAIL >"$SCRIPT_DIR/dns/10.0.0.53/git.example.com.A"
+  check_git
+  assert_eq "check, the first DNS server fails, the second answers" "0 NOERROR" "$STATUS$ERR $(jq -r .dns.status <<<"$OUT")"
+  rm "$SCRIPT_DIR/dns/10.0.0.54/git.example.com.A"
+  check_git
+  assert_eq "check, one DNS server fails, the other is silent" "1 SERVFAIL" "$STATUS$ERR $(jq -r .dns.status <<<"$OUT")"
+
+  STUB_ENV=(DNS="")
+  check_git
+  check_fails "check, the VPN gave no DNS server" "The VPN has no IPv4 DNS server to ask for the name"
+  STUB_ENV=(DNS="2001:db8::53 10.0.0.53")
+  answer git.example.com NXDOMAIN
+  check_git
+  assert_eq "check, an IPv6 DNS server is left out" '1 ["10.0.0.53"]' "$STATUS$ERR $(jq -c .dns.servers <<<"$OUT")"
+  rm "$SCRIPT_DIR/cli/dig"
+  check_git
+  check_fails "check without dig" "dig is missing, install the package bind"
+}
+
+test_check_addresses() {
+  check_setup
+  answer git.example.com NOERROR 10.2.0.1 10.2.0.2 10.2.0.3
+  echo "No route to host" >"$SCRIPT_DIR/tcp/10.2.0.1"
+  echo ok | tee "$SCRIPT_DIR/tcp/10.2.0.3" >"$SCRIPT_DIR/tcp/10.2.0.2"
+  check_git
+  assert_eq "check, the second address connects: success" '0 {"ok":true,"address":"10.2.0.2","error":null}' \
+    "$STATUS$ERR $(jq -c .tcp <<<"$OUT")"
+  assert_eq "check, the second address connects: the third is not tried" 2 "$(grep -c ^curl <<<"$SENT")"
+  echo 10.2.0.1 >"$SCRIPT_DIR/direct"
+  check_git
+  assert_eq "check, one address of three is direct: the path is direct" direct "$(jq -r .path <<<"$OUT")"
+
+  # 127.0.0.1 as an answer is an address of this machine
+  answer git.example.com NOERROR 127.0.0.1 0.0.0.0 10.2.1.1 10.2.1.2 10.2.1.3 10.2.1.4 10.2.1.5
+  echo ok >"$SCRIPT_DIR/tcp/10.2.1.5"
+  echo "Connection refused" >"$SCRIPT_DIR/tcp/10.2.1.4"
+  check_git
+  assert_eq "check, many addresses: the first four usable ones are tried" "10.2.1.1 10.2.1.2 10.2.1.3 10.2.1.4" \
+    "$(grep -o 'telnet://[0-9.]*' <<<"$SENT" | cut -c10- | paste -sd' ')"
+  assert_eq "check, many addresses: the last one tried is reported" '1 {"ok":false,"address":"10.2.1.4","error":"Connection refused"}' \
+    "$STATUS$ERR $(jq -c .tcp <<<"$OUT")"
+  assert_eq "check, many addresses: the answer is shown as it is" 7 "$(jq '.dns.addresses | length' <<<"$OUT")"
+
+  answer git.example.com NOERROR 127.0.0.1
+  check_git
+  assert_eq "check, no usable address: nothing is connected, no path" "1 No address to connect to null 0" \
+    "$STATUS$ERR $(jq -r '"\(.tcp.error) \(.path)"' <<<"$OUT") $(grep -c ^curl <<<"$SENT")"
+}
+
+test_check_tunnel() {
+  local state
+  check_setup
+  answer git.example.com NOERROR 10.2.0.10
+  echo ok >"$SCRIPT_DIR/tcp/10.2.0.10"
+
+  for state in activating failed; do
+    tunnel lab "$state"
+    check_git
+    check_fails "check while the VPN is $state" "VPN is not connected"
+    assert_eq "check while the VPN is $state: nothing is sent" "" "$SENT"
+  done
+  tunnel "" ""
+  check 10.2.0.10
+  check_fails "check without a tunnel" "VPN is not connected"
+  assert_eq "check without a tunnel: nothing is sent" "" "$SENT"
+  tunnel work active
+  check git.example.com
+  assert_eq "check with a tunnel without the split mode" 0 "$STATUS"
+  rm "$SCRIPT_DIR/ppp0"
+  check_git
+  check_fails "check, the unit is active, ppp0 is gone" "VPN is not connected"
+  assert_eq "check, the unit is active, ppp0 is gone: nothing is sent" "" "$SENT"
+
+  echo 192.0.2.99 >"$SCRIPT_DIR/ppp0"
+  echo 10.0.0.53 >"$SCRIPT_DIR/direct"
+  check_git
+  check_fails "check, the route of the DNS server is not through ppp0" \
+    "The VPN DNS server 10.0.0.53 is not reached through ppp0, the query was not sent"
+  assert_eq "check, the route of the DNS server is not through ppp0: nothing is sent" "" "$SENT"
+  : >"$SCRIPT_DIR/direct"
+
+  # ppp0 disappears in the middle: what follows is not a result
+  # shellcheck disable=SC2016 # expanded by the stubs
+  for state in 'rm -f "$SCRIPT_DIR/ppp0"; exit 9' 'echo 192.0.2.98 >"$SCRIPT_DIR/ppp0"'; do
+    echo 192.0.2.99 >"$SCRIPT_DIR/ppp0"
+    echo "$state" >"$SCRIPT_DIR/on-dig"
+    check_git
+    check_fails "check, ppp0 changes during the DNS query" "The VPN went down during the check"
+    assert_eq "check, ppp0 changes during the DNS query: nothing more is sent" 1 "$(wc -l <<<"$SENT")"
+  done
+  rm "$SCRIPT_DIR/on-dig"
+  echo 192.0.2.99 >"$SCRIPT_DIR/ppp0"
+  # shellcheck disable=SC2016 # expanded by the stub
+  echo 'rm -f "$SCRIPT_DIR/ppp0"' >"$SCRIPT_DIR/on-curl"
+  check_git
+  check_fails "check, ppp0 disappears before the connection" "The VPN went down during the check"
+}
+
+# ────────────────────────────────────────────────────────────────────────────────
 
 test_source_guard
 test_help
@@ -2601,6 +2997,12 @@ test_routes_signals
 test_routes_lock
 test_status_mode
 test_usage_split
+test_check_target
+test_check_arguments
+test_check_result
+test_check_dns
+test_check_addresses
+test_check_tunnel
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 ((failed == 0))

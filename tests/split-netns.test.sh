@@ -2,7 +2,7 @@
 
 # Tests for the root script system/openfortivpn-split with the real kernel, ip, dig, ss, curl, flock and sysctl, in a
 # network namespace of its own. tests/split.test.sh covers the branches of the script with stubs; this one checks where
-# the packets really go.
+# the packets really go. `fortivpn check` runs here as well: it must send nothing through the physical interface.
 # Run: bash tests/split-netns.test.sh
 # No root is needed. Exit code 77: skipped, the line SKIP names the reason.
 #
@@ -18,6 +18,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SELF="$ROOT/tests/split-netns.test.sh"
 SPLIT="$ROOT/system/openfortivpn-split"
 WRAPPER="$ROOT/system/openfortivpn-saml"
+FORTIVPN="$ROOT/bin/fortivpn"
 SKIPPED=77
 
 # shellcheck source=tests/assert.sh
@@ -38,7 +39,7 @@ enter() {
   local cmd reason
   local -a unshare=(unshare -Urnpf --mount-proc --kill-child)
   command -v dig >/dev/null || skip "dig is missing, it is in the Arch package bind"
-  for cmd in unshare nsenter ip ss sysctl curl flock pgrep python3; do
+  for cmd in unshare nsenter ip ss sysctl curl flock pgrep python3 jq; do
     command -v "$cmd" >/dev/null || skip "$cmd is missing"
   done
   reason="$("${unshare[@]}" true 2>&1)" || skip "no permission to create a network namespace: $reason"
@@ -101,7 +102,7 @@ make_programs() {
   # side.py <name> <interface> <address of its DNS server> <directory with the answers>
   # HTTP on every address: / gives the name of the side, /packets "<destination> <count>" of the IPv4 packets that
   # came in since the last call. Port 443 echoes. The DNS server gives the addresses in the file <name> behind an
-  # alias, NXDOMAIN without a file
+  # alias, NXDOMAIN without a file; it has no AAAA records
   cat >"$TMP/side.py" <<'PYTHON'
 import collections, http.server, os, socket, socketserver, struct, sys, threading, time
 
@@ -120,7 +121,8 @@ def count():
         while True:
             try:
                 packets[socket.inet_ntoa(sniffer.recv(65535)[16:20])] += 1
-            except BlockingIOError:
+            except OSError:
+                # Nothing more to read, or the interface has just disappeared
                 return
 
 
@@ -168,7 +170,7 @@ class Dns(socketserver.BaseRequestHandler):
             server.sendto(query[:2] + b"\x81\x83" + struct.pack(">4H", 1, 0, 0, 0) + question, self.client_address)
             return
         with open(path) as file:
-            addresses = file.read().split()
+            addresses = file.read().split() if question[-4:-2] == b"\x00\x01" else []
         alias = b"\x05alias\xc0\x0c"
         reply = query[:2] + b"\x81\x80" + struct.pack(">4H", 1, 1 + len(addresses), 0, 0) + question
         reply += b"\xc0\x0c" + struct.pack(">HHIH", 5, 1, 60, len(alias))
@@ -237,6 +239,9 @@ STUB
 #!/bin/bash
 case "$*" in
 "show -P MainPID openfortivpn@work.service") cat "${0%/*}/../wrapper.pid" ;;
+"list-units openfortivpn@* --all --plain --no-legend --no-pager")
+  echo "openfortivpn@work.service loaded active running VPN"
+  ;;
 "show -p ActiveState -p InvocationID openfortivpn@work.service")
   printf 'ActiveState=active\nInvocationID=%s\n' "$INVOCATION_ID"
   ;;
@@ -374,7 +379,8 @@ drop_tunnel() {
   pkill -P "$TUNNEL_PID"
   kill "$SERVER"
   wait "$TUNNEL_PID" "$SERVER" 2>/dev/null
-  ip link del ppp0
+  # The tests of `fortivpn check` may have removed it already
+  [[ ! -e /proc/sys/net/ipv4/conf/ppp0 ]] || ip link del ppp0
   kill "$VPN"
   wait "$VPN" 2>/dev/null
 }
@@ -703,6 +709,146 @@ test_rollback() {
   ORIGINAL="$original"
 }
 
+# check <argument>...: runs fortivpn check, sets OUT, ERR and STATUS, and PHYSICAL_PACKETS and VPN_PACKETS to what it
+# has sent. CHECK_PATH is the PATH of the command
+check() {
+  take_packets
+  env -u XDG_CONFIG_HOME -u XDG_STATE_HOME HOME="$TMP/home" PATH="${CHECK_PATH:-$PATH}" \
+    "$FORTIVPN" check "$@" </dev/null >"$TMP/out" 2>"$TMP/err"
+  STATUS=$?
+  OUT="$(<"$TMP/out")" ERR="$(<"$TMP/err")"
+  take_packets
+}
+
+# assert_private <name>: the check has sent nothing to the physical side; only the tunnel itself sends there
+assert_private() {
+  assert_eq "$1: no packet on the physical interface" "$GATEWAY" "$(destinations "$PHYSICAL_PACKETS")"
+}
+
+# check_result: the main parts of the JSON result in one line
+check_result() { jq -r '"\(.dns.status) \(.dns.addresses | join(",")) \(.tcp.ok) \(.tcp.error) \(.path)"' <<<"$OUT"; }
+
+# check_refused <name>: the check sends no query when the DNS server is not behind ppp0
+check_refused() {
+  check git.example.com
+  assert_eq "$1: refused" \
+    "1  Error: The VPN DNS server $VPN_DNS is not reached through ppp0, the query was not sent" "$STATUS $OUT $ERR"
+  assert_private "$1"
+  assert_eq "$1: nothing in the tunnel either" "" "$VPN_PACKETS"
+}
+
+test_check() {
+  local files
+  mkdir -p "$TMP/home/.config"
+  printf 'work | vpn.example.com |\n%s\n' "$LIST" >"$TMP/home/.config/openfortivpn-profiles.conf"
+  # The names have other addresses outside: an answer of the wrong server would show
+  echo "$UNLISTED" >"$TMP/dns.vpn/git.example.com"
+  echo 203.0.113.99 >"$TMP/dns.physical/git.example.com"
+  echo 203.0.113.99 >"$TMP/dns.physical/none.example.com"
+  connect "$LIST"
+  files="$(find "$TMP/home" -type f -exec sha256sum {} +)"
+  remember
+
+  # The route of the address is direct, the check goes through ppp0 all the same
+  check --json git.example.com
+  assert_eq "check, a name outside the list" "0  NOERROR $UNLISTED true null direct" "$STATUS $ERR $(check_result)"
+  assert_private "check, a name outside the list"
+  assert_eq "check, a name outside the list: DNS and TCP use the tunnel" "$VPN_DNS $UNLISTED" \
+    "$(destinations "$VPN_PACKETS")"
+  check --json "$UNLISTED:80"
+  assert_eq "check, an address outside the list" "0  null  true null direct" "$STATUS $ERR $(check_result)"
+  assert_private "check, an address outside the list"
+  check --json corp.example.com
+  assert_eq "check, a name of the list" "0  NOERROR $CORP true null vpn" "$STATUS $ERR $(check_result)"
+  check --json git.example.com:81
+  assert_eq "check, no server on the port" "1  NOERROR $UNLISTED false Connection refused direct" \
+    "$STATUS $ERR $(check_result)"
+  assert_private "check, no server on the port"
+  check --json none.example.com
+  assert_eq "check, a name the VPN does not know" "1  NXDOMAIN  false No address to connect to null" \
+    "$STATUS $ERR $(check_result)"
+  assert_private "check, a name the VPN does not know"
+  # Not only the stand: without the binding the packets do go to the physical side
+  way "$UNLISTED" >/dev/null
+  take_packets
+  assert_contains "the physical side counts a connection that is not bound" "$UNLISTED " "$PHYSICAL_PACKETS"
+
+  assert_eq "check changes no route and no DNS setting" "$BEFORE" "$(observe)"
+  assert_eq "check leaves the profile file as it is and creates no file" "$files" \
+    "$(find "$TMP/home" -type f -exec sha256sum {} +)"
+
+  # ppp0 is up, the DNS server is behind the physical interface: for the source address of dig only, then for all
+  ip rule add from 198.51.100.2 lookup 100
+  ip route add default via "$ROUTER" dev phys0 table 100
+  check_refused "check, another DNS route for the address of ppp0"
+  ip route del default table 100
+  ip rule del lookup 100
+  ip route del "$VPN_DNS"
+  check_refused "check, the DNS route is gone"
+  disconnect "check"
+}
+
+# lose_before <dig|curl>: the program of the check starts only after ppp0 has disappeared, sets CHECK_PATH
+lose_before() {
+  rm -rf "$TMP/lose"
+  mkdir "$TMP/lose"
+  printf '#!/bin/bash\nip link del ppp0 2>/dev/null\nexec %q "$@"\n' "$(command -v "$1")" >"$TMP/lose/$1"
+  chmod +x "$TMP/lose/$1"
+  CHECK_PATH="$TMP/lose:$PATH"
+}
+
+# lose_after <address>: ppp0 disappears as soon as the VPN side has got a packet for the address
+lose_after() {
+  (
+    wait_for vpn_got "$1"
+    ip link del ppp0
+  ) &
+  LOSER=$!
+}
+vpn_got() { in_side "$VPN" curl -qsS --noproxy '*' http://127.0.0.1/packets | grep "^$1 "; }
+
+test_check_without_ppp0() {
+  local silent=10.1.0.66 when target lost="1  Error: The VPN went down during the check"
+  echo "$UNLISTED" >"$TMP/dns.vpn/git.example.com"
+
+  for when in dig curl; do
+    connect "$LIST"
+    lose_before "$when"
+    check git.example.com
+    CHECK_PATH=""
+    assert_eq "ppp0 disappears right before $when: an error" "$lost" "$STATUS $OUT $ERR"
+    assert_private "ppp0 disappears right before $when"
+    if [[ "$when" == dig ]]; then
+      assert_eq "ppp0 disappears right before dig: nothing in the tunnel" "" "$VPN_PACKETS"
+      assert_contains "without ppp0 the route of the DNS server is the physical one" "dev phys0" \
+        "$(ip -4 route get "$VPN_DNS")"
+      check git.example.com
+      assert_eq "check without ppp0: an error" "1  Error: VPN is not connected" "$STATUS $OUT $ERR"
+      assert_private "check without ppp0"
+    fi
+    disconnect "ppp0 disappears before $when"
+  done
+
+  # While the program waits: the first packet is out, a repeated one must not take the other way
+  for when in dig curl; do
+    connect "$LIST"
+    in_side "$VPN" ip route add table local blackhole "$silent"
+    target="$silent"
+    if [[ "$when" == dig ]]; then
+      printf '%s\n' "$silent $VPN_DNS" >"$TMP/link/dns"
+      target=git.example.com
+    fi
+    lose_after "$silent"
+    check "$target"
+    wait "$LOSER"
+    assert_eq "ppp0 disappears while $when waits: an error" "$lost" "$STATUS $OUT $ERR"
+    assert_private "ppp0 disappears while $when waits"
+    assert_eq "ppp0 disappears while $when waits: the address is behind the physical interface then" physical \
+      "$(way "$silent")"
+    disconnect "ppp0 disappears while $when waits"
+  done
+}
+
 # ────────────────────────────────────────────────────────────────────────────────
 
 if [[ "${1:-}" != --inside ]]; then
@@ -721,6 +867,8 @@ test_transitions
 test_full_repair
 test_cleanup
 test_rollback
+test_check
+test_check_without_ppp0
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 ((failed == 0))
