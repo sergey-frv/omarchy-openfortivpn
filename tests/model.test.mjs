@@ -658,7 +658,7 @@ test("checkRows: text of the CLI cannot act as a placeholder or a replacement pa
 
 // What a command of the CLI ended with
 function run(change = {}) {
-  return { exitCode: 0, timedOut: false, dropped: false, output: "", errors: "", ...change }
+  return { exitCode: 0, timedOut: false, output: "", errors: "", ...change }
 }
 
 test("sameTunnel: only an up tunnel of the same profile goes on, not a new connection of it", () => {
@@ -697,9 +697,6 @@ test("routesOutcome: the list, or the last good one with the reason", () => {
   assert.equal(unreadable.routes, good.routes)
   assert.equal(unreadable.error, "fortivpn printed an answer the panel cannot read")
   assert.equal(unreadable.log, "list is not JSON")
-
-  // The answer is about another profile or a list that has changed since: it has to be read again.
-  assert.equal(Model.routesOutcome(run({ dropped: true, output: routesJson() }), good.routes), null)
 })
 
 test("checkOutcome: any output is a result, also one without a connection", () => {
@@ -714,7 +711,6 @@ test("checkOutcome: any output is a result, also one without a connection", () =
   assert.equal(unreadable.result, null)
   assert.equal(unreadable.error, "fortivpn printed an answer the panel cannot read")
   assert.notEqual(unreadable.log, "")
-  assert.equal(Model.checkOutcome(run({ dropped: true, output: checkJson() })), null)
 })
 
 test("changeOutcome: a failure is told once, on the screen or in a notification", () => {

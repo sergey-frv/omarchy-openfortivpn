@@ -59,15 +59,17 @@ Panel {
   // applies the list again.
   readonly property bool listedAlready: vpn.checkResult !== null && vpn.checkResult.fix === "apply"
   // Cursor of the screen, by name: the list is read again while it is open,
-  // and the cursor must stay on its row. A row is "route:" and its value.
+  // and the cursor must stay on its row. A row is routePrefix and its value.
   property string screenCursor: "split"
   property int screenCursorIndex: 0
+  readonly property string routePrefix: "route:"
   readonly property var screenItems: {
     var items = []
     if (vpn.routes) items.push("split")
     if (vpn.routes && vpn.routes.pending === "apply") items.push("apply")
     if (checkable) items.push("field", "check", "add")
-    return vpn.routes ? items.concat(vpn.routes.routes.map(function(route) { return "route:" + route.value })) : items
+    // itemOf() counts on the routes standing last.
+    return vpn.routes ? items.concat(vpn.routes.routes.map(function(route) { return root.routePrefix + route.value })) : items
   }
   onScreenItemsChanged: {
     // Loading: the cursor waits for the list
@@ -177,7 +179,7 @@ Panel {
   }
 
   function removeCursorRoute() {
-    if (screenProfile !== "" && cursorActive && screenCursor.indexOf("route:") === 0) changeRoutes("remove", screenCursor.substring(6))
+    if (screenProfile !== "" && cursorActive && screenCursor.indexOf(routePrefix) === 0) changeRoutes("remove", screenCursor.substring(routePrefix.length))
   }
 
   // Clicking the profile that is already up or connecting does nothing; the
@@ -754,7 +756,8 @@ Panel {
       if (key === "apply") return applyButton
       if (key === "field") return addressField
       if (key === "check" || key === "add") return checkButtons
-      return routeRows.itemAt(root.screenItems.indexOf(key) - root.screenItems.length + routeRows.count)
+      var firstRoute = root.screenItems.length - routeRows.count
+      return routeRows.itemAt(root.screenItems.indexOf(key) - firstRoute)
     }
 
     spacing: Style.space(12)
@@ -1026,7 +1029,7 @@ Panel {
   component RouteRow: CursorSurface {
     id: routeRow
     property var route: null
-    readonly property string key: "route:" + route.value
+    readonly property string key: root.routePrefix + route.value
 
     hasCursor: root.cursorActive && root.screenCursor === key
     foreground: root.foreground

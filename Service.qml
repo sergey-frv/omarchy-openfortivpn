@@ -58,7 +58,7 @@ Item {
   property bool publicIpChecked: false
   property real _publicIpAt: 0
   property string _publicIpOutput: ""
-  readonly property bool busy: checkProcess.running || statusProcess.running || profilesProcess.running
+  readonly property bool busy: installedProcess.running || statusProcess.running || profilesProcess.running
 
   // Polls left at the fast rate after an action, so the state change that
   // follows is seen within seconds rather than at the next slow tick.
@@ -76,7 +76,6 @@ Item {
   // read failed: the list may then be out of date.
   property var routes: null
   property string routesError: ""
-  property bool _routesOutdated: false
 
   // A change of the split tunnel, see changeRoutes(). changeError and
   // changeWarnings stay until the next change or showRoutes(); they belong to
@@ -119,11 +118,11 @@ Item {
       root.installed = false
       return
     }
-    if (checkProcess.running || statusProcess.running) return
+    if (installedProcess.running || statusProcess.running) return
     // Checked on every poll, so removing the CLI flips the widget to "not
     // installed" instead of polling a missing binary.
-    checkProcess.command = ["test", "-x", root.cliPath]
-    checkProcess.running = true
+    installedProcess.command = ["test", "-x", root.cliPath]
+    installedProcess.running = true
   }
 
   function refreshProfiles() {
@@ -177,7 +176,7 @@ Item {
     root.routesError = ""
     if (!changeProcess.running) forgetChange()
     // The end of the old read starts the new one.
-    root._routesOutdated = routesProcess.running
+    routesProcess.dropped = true
     routesProcess.running = false
     refreshRoutes()
   }
@@ -191,6 +190,7 @@ Item {
     // In the middle of a change the file is ahead of the tunnel; the end of
     // the change reads the list again.
     if (!root.installed || root.routesProfile === "" || routesProcess.running || changeProcess.running) return
+    routesProcess.dropped = false
     routesProcess.command = Model.routesArgv(root.cliPath, root.routesProfile)
     routesProcess.running = true
   }
@@ -208,7 +208,7 @@ Item {
     if (argv.length === 0) return false
     root.changeProfile = name
     forgetChange()
-    root._routesOutdated = routesProcess.running
+    routesProcess.dropped = true
     changeProcess.command = argv
     changeProcess.running = true
     return true
@@ -420,7 +420,7 @@ Item {
   }
 
   CliProcess {
-    id: checkProcess
+    id: installedProcess
     onFinished: function(exitCode) {
       var wasInstalled = root.installed
       root.installed = exitCode === 0
@@ -478,6 +478,9 @@ Item {
     id: cli
     property int timeoutMs: 10000
     property bool timedOut: false
+    // Nobody waits for the answer any more. Whoever starts the command again
+    // clears it, not onStarted, which may come after the drop.
+    property bool dropped: false
     readonly property Timer watchdog: Timer {
       interval: cli.timeoutMs
       onTriggered: {
@@ -500,21 +503,16 @@ Item {
   }
 
   // How a command ended, for the outcome functions of Model.js.
-  function runOf(process, dropped, exitCode, output, errors) {
-    return { exitCode: exitCode, timedOut: process.timedOut, dropped: dropped, output: output, errors: errors }
+  function runOf(process, exitCode, output, errors) {
+    return { exitCode: exitCode, timedOut: process.timedOut, output: output, errors: errors }
   }
 
   CliProcess {
     id: routesProcess
     onFinished: function(exitCode, output, errors) {
-      var run = root.runOf(routesProcess, root._routesOutdated, exitCode, output, errors)
-      var outcome = Model.routesOutcome(run, root.routes, root.tr)
-      root._routesOutdated = false
-      if (!outcome) {
-        // Another profile was chosen or the list was changed meanwhile.
-        root.refreshRoutes()
-        return
-      }
+      // Another profile was chosen or the list was changed meanwhile.
+      if (dropped) return root.refreshRoutes()
+      var outcome = Model.routesOutcome(root.runOf(routesProcess, exitCode, output, errors), root.routes, root.tr)
       if (outcome.log !== "") console.warn("sergey-frv.openfortivpn", outcome.log)
       root.routes = outcome.routes
       root.routesError = outcome.error
@@ -529,7 +527,7 @@ Item {
     // Model.changeArgv), and the list shows what has become of the change.
     timeoutMs: 120000
     onFinished: function(exitCode, output, errors) {
-      var run = root.runOf(changeProcess, false, exitCode, output, errors)
+      var run = root.runOf(changeProcess, exitCode, output, errors)
       var outcome = Model.changeOutcome(run, root.changeProfile, root.routesProfile === root.changeProfile, root.tr)
       root.changeError = outcome.error
       root.changeWarnings = outcome.warnings
@@ -544,14 +542,12 @@ Item {
 
   CliProcess {
     id: vpnCheckProcess
-    // clearCheck() was called
-    property bool dropped: false
     // Two DNS servers and four addresses that do not answer take 36 s, each
     // further server 4 s.
     timeoutMs: 60000
     onFinished: function(exitCode, output, errors) {
-      var outcome = Model.checkOutcome(root.runOf(vpnCheckProcess, dropped, exitCode, output, errors), root.tr)
-      if (!outcome) return
+      if (dropped) return
+      var outcome = Model.checkOutcome(root.runOf(vpnCheckProcess, exitCode, output, errors), root.tr)
       if (outcome.log !== "") console.warn("sergey-frv.openfortivpn", outcome.log)
       root.checkError = outcome.error
       root.checkResult = outcome.result

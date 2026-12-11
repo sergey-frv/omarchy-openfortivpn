@@ -271,16 +271,13 @@ function unreadable(tr) {
 }
 
 // What the end of a command of the CLI means for the service: routesOutcome,
-// checkOutcome and changeOutcome. `run` is
-// { exitCode, timedOut, dropped, output, errors }, dropped when nobody waits
-// for the answer any more: then there is no outcome, null. `log` is for the
-// journal of the shell.
+// checkOutcome and changeOutcome. `run` is { exitCode, timedOut, output,
+// errors }; `log` is for the journal of the shell.
 
 // `routes list`: { routes, error, log }. After a failure routes is `last`, the
 // list of before; the same list keeps its object: a new one would rebuild the
 // rows on the screen.
 function routesOutcome(run, last, tr) {
-  if (run.dropped) return null
   if (run.exitCode !== 0) return { routes: last, error: runError(run, tr), log: "" }
   var parsed = parseRoutes(run.output)
   if (!parsed.ok) return { routes: last, error: unreadable(tr), log: parsed.error }
@@ -291,7 +288,6 @@ function routesOutcome(run, last, tr) {
 // `check`: { result, error, log }. Any output is a result, also with exit
 // code 1: no connection.
 function checkOutcome(run, tr) {
-  if (run.dropped) return null
   if (run.output.trim() === "") return { result: null, error: runError(run, tr), log: "" }
   var parsed = parseCheck(run.output)
   if (!parsed.ok) return { result: null, error: unreadable(tr), log: parsed.error }
