@@ -552,7 +552,7 @@ find_gateway_hop() {
 
 # fail_covered <address>
 fail_covered() {
-  local reason="no route of the list may cover the VPN gateway or the gateway of the local network"
+  local reason="a route of the list or of another program leads there, remove that route"
   [[ "$SPLIT" == true ]] || reason="another program has a route for it there, remove that route"
   fail "$1 would be reached through $TUNNEL: $reason"
 }
@@ -591,6 +591,8 @@ route_split() {
   DNS_SERVERS=()
   read_link dns
   for value in "${LINK_VALUES[@]}"; do
+    [[ "$value" != "$PHYSICAL_GATEWAY" ]] || fail "the DNS server $value of the VPN has the address of your router: the\
+ split tunnel does not work in this network, turn it off"
     ! is_address "$value" || DNS_SERVERS+=("$value")
   done
   ((${#NAMES[@]} == 0 || ${#DNS_SERVERS[@]})) ||

@@ -1184,7 +1184,7 @@ print_check() {
     printf 'Route now: through the VPN\n'
     case "$LISTED $fix" in
     "false apply") printf 'The tunnel does not use the name yet: applications do not ask the DNS of the VPN for it\n' ;;
-    "false "*) printf 'The list does not cover the name: applications do not ask the DNS of the VPN for it\n' ;;
+    "false "*) printf 'The applied list does not cover the name: applications do not ask the DNS of the VPN for it\n' ;;
     esac
     ;;
   direct) printf 'Route now: direct, not through the VPN\n' ;;

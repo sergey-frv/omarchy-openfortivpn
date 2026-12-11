@@ -258,8 +258,8 @@ list. `Route now` tells which way your applications go at the moment. Here the s
 applications go past it, so the name belongs in the list.
 
 A name outside the list can have an address inside a listed subnet. Then the route is `through the VPN`, but
-applications still look the name up in your usual DNS and may not find it. `check` says that the list does not cover the
-name, and suggests to add it in that case too.
+applications still look the name up in your usual DNS and may not find it. `check` says that the applied list does not
+cover the name, and suggests to add it in that case too.
 
 When the name is in the list already, but the tunnel does not use it yet, `check` suggests `fortivpn routes apply`
 instead: it applies the profile file and looks the addresses up at once. This happens when the name has just got a new
@@ -278,8 +278,8 @@ For scripts, `--json` prints `{"target", "host", "port", "dns": {"status", "serv
 
 - `dns.status` is `TIMEOUT` when no server answers, and `null` for an IPv4 address.
 - `path` is `vpn`, `direct`, or `null` when there is no address.
-- `listed` is `false` when the split tunnel is on and its list does not cover the name, and `null` for an IPv4 address
-  or without the split tunnel.
+- `listed` is `false` when the split tunnel is on and the applied list does not cover the name, and `null` for an IPv4
+  address or without the split tunnel.
 - `fix` is what makes applications use the VPN: `add` the name to the list, `apply` the list again, or `null`, also
   when the split tunnel is off.
 
@@ -319,8 +319,8 @@ change is made and the command prints a warning.
 
 The signpost button in a profile's row opens the profile's split tunnel. There you can switch it on and off, remove
 destinations, check an address and add it with **Add to \<profile\>**. When a check finds that the list has the name,
-but the tunnel does not use its address yet, the button becomes **Apply the list again**. The panel says when the VPN
-has to be reconnected, and shows **Apply** when the profile file was edited but not applied.
+but the tunnel does not use the name or its address yet, the button becomes **Apply the list again**. The panel says
+when the VPN has to be reconnected, and shows **Apply** when the profile file was edited but not applied.
 
 The address field works only while this profile is connected. Otherwise, add destinations with `fortivpn routes add`.
 
@@ -335,11 +335,11 @@ check.
 - **Applications with their own DNS.** A browser with DNS over HTTPS does not ask the DNS servers of the VPN, so it may
   not find internal names. Turn DNS over HTTPS off in the browser. Listed subnets and addresses work regardless.
 - **Overlapping networks.** The list is checked against the routes of the machine only when it is applied. If the local
-  network or Docker uses the same subnet as an entry, or an entry covers the VPN gateway or your router, the VPN does
-  not connect, and `fortivpn status` shows the reason. Remove the entry with `fortivpn routes remove`, or turn the split
-  tunnel off, and connect again. If they use only a part of a listed subnet, the VPN connects, but that part stays
-  outside it. `fortivpn routes add` warns about this when the profile is connected, and `fortivpn check` shows
-  `Route now: direct` for such an address.
+  network or Docker uses the same subnet as an entry, an entry covers the VPN gateway or your router, or a DNS server of
+  the VPN has the address of your router, the VPN does not connect, and `fortivpn status` shows the reason. Remove the
+  entry with `fortivpn routes remove`, or turn the split tunnel off, and connect again. If they use only a part of a
+  listed subnet, the VPN connects, but that part stays outside it. `fortivpn routes add` warns about this when the
+  profile is connected, and `fortivpn check` shows `Route now: direct` for such an address.
 - **One VPN at a time.** `fortivpn up` stops any other tunnel first. If another profile is connecting or connected all
   the same, for example after `systemctl start`, a profile with a `split` line does not connect, and neither does any
   other profile next to it. `fortivpn status` or `fortivpn log <profile>` names the running one.

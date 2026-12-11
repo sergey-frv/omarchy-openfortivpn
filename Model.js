@@ -230,7 +230,7 @@ function checkRows(result, tr) {
   if (otherDns && result.fix === "apply")
     route = t("check.routeNameNotApplied", "through the VPN, but applications ask another DNS for the name: the tunnel does not use it yet")
   else if (otherDns)
-    route = t("check.routeNoName", "through the VPN, but applications ask another DNS for the name: the list does not cover it")
+    route = t("check.routeNoName", "through the VPN, but applications ask another DNS for the name: the applied list does not cover it")
   else if (result.path === "vpn") route = t("check.routeVpn", "through the VPN")
   else if (result.path === "direct" && result.fix === "apply")
     route = t("check.routeNotApplied", "direct: it is on the list, but the tunnel does not use this address yet")
@@ -345,8 +345,8 @@ function typedTarget(text) {
   var value = typeof text === "string" ? text.trim() : ""
   var scheme = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.exec(value)
   var prefix = scheme ? scheme[0] : ""
-  // A subnet, also a misspelt one, is not a host with a path
-  if (prefix === "" && /^[0-9.]+\/[^\/?#\\@]*$/.test(value)) return value.substring(0, MAX_TARGET)
+  // A subnet, also a misspelt one, is not a host with a path: up to three characters or a mask like 255.255.0.0
+  if (prefix === "" && /^[0-9.]+\/([^\/?#\\@]{0,3}|[0-9]+\.[0-9.]+)$/.test(value)) return value.substring(0, MAX_TARGET)
   var host = value.substring(prefix.length).split(/[\/?#\\]/)[0]
   return (prefix + host.substring(host.lastIndexOf("@") + 1)).substring(0, MAX_TARGET)
 }

@@ -61,7 +61,7 @@
   "check.route": "Route",
   "check.routeVpn": "through the VPN",
   "check.routeDirect": "direct, not through the VPN",
-  "check.routeNoName": "through the VPN, but applications ask another DNS for the name: the list does not cover it",
+  "check.routeNoName": "through the VPN, but applications ask another DNS for the name: the applied list does not cover it",
   "check.routeNameNotApplied": "through the VPN, but applications ask another DNS for the name: the tunnel does not use it yet",
   "check.routeNotApplied": "direct: it is on the list, but the tunnel does not use this address yet",
   "check.apply": "Apply the list again",

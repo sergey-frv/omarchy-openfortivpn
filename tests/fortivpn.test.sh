@@ -2892,7 +2892,7 @@ test_check_list() {
     "$STATUS$ERR $(jq -r '"\(.path) \(.listed) \(.fix)"' <<<"$OUT")"
   check git.example.com
   assert_eq "check as text, only the address is in the list" "0 Route now: through the VPN
-The list does not cover the name: applications do not ask the DNS of the VPN for it
+The applied list does not cover the name: applications do not ask the DNS of the VPN for it
 $add git.example.com" "$STATUS$ERR $(tail -n 3 <<<"$OUT")"
   check --json notcorp.example.com
   assert_eq "check, a name that only ends like one of the list" "false add" "$(jq -r '"\(.listed) \(.fix)"' <<<"$OUT")"
@@ -2926,6 +2926,10 @@ $apply" "$STATUS$ERR $(tail -n 2 <<<"$OUT")"
   assert_eq "check as text, the file has the name, the tunnel has only the address" "0 Route now: through the VPN
 The tunnel does not use the name yet: applications do not ask the DNS of the VPN for it
 $apply" "$STATUS$ERR $(tail -n 3 <<<"$OUT")"
+  check a.corp.example.com
+  assert_eq "check as text, the file covers the name, the tunnel has only the address" "0 Route now: through the VPN
+The applied list does not cover the name: applications do not ask the DNS of the VPN for it
+$add a.corp.example.com" "$STATUS$ERR $(tail -n 3 <<<"$OUT")"
   printf '%s\n' 10.2.0.10 10.0.0.10 >"$SCRIPT_DIR/direct"
 
   # No list in use. A direct route belongs to another network: neither adding nor applying would change it

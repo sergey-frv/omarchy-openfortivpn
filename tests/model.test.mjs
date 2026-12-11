@@ -527,9 +527,13 @@ test("typedTarget leaves nothing of a pasted URL but its scheme, host and port",
     ["git.example.com/login?next=https://secret.example.com/secret", "git.example.com"],
     ["git.example.com#secret", "git.example.com"],
     ["192.0.2.10/secret/secret", "192.0.2.10"],
+    ["192.0.2.10/secret", "192.0.2.10"],
+    ["192.0.2.10/123456", "192.0.2.10"],
     // A subnet, and what looks like a misspelt one: the CLI says what is wrong with it
     ["10.0.0.0/16", "10.0.0.0/16"],
+    ["10.0.0.0/", "10.0.0.0/"],
     ["10.0.0.0/l6", "10.0.0.0/l6"],
+    ["10.0.0.0/255.255.0.0", "10.0.0.0/255.255.0.0"],
     ["[2001:db8::1]:443", "[2001:db8::1]:443"],
     ["https://", "https://"],
     ["/secret", ""]
@@ -627,7 +631,7 @@ test("checkRows: DNS, TCP and the route, each in words", () => {
   assert.deepEqual(route("vpn", true), { label: "Route", text: "through the VPN", tone: "normal" })
   // The connection of the check works, that of an application does not
   assert.deepEqual(route("vpn", false, "add"), {
-    label: "Route", text: "through the VPN, but applications ask another DNS for the name: the list does not cover it", tone: "error"
+    label: "Route", text: "through the VPN, but applications ask another DNS for the name: the applied list does not cover it", tone: "error"
   })
   assert.deepEqual(route("vpn", false, "apply"), {
     label: "Route", text: "through the VPN, but applications ask another DNS for the name: the tunnel does not use it yet", tone: "error"

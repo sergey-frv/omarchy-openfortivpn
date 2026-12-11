@@ -1291,6 +1291,16 @@ $GATEWAY_ROUTE" "no "
   run_apply
   assert_applied "servers that are no plain IPv4 address are ignored" "10.0.0.53 dev ppp0 proto 213 scope link
 $GATEWAY_ROUTE" "no "
+
+  echo 192.0.2.1 >"$CASE/dns"
+  run_split -- true
+  remember
+  run_apply
+  assert_unchanged "a DNS server with the address of the router" \
+    "ERROR:  the DNS server 192.0.2.1 of the VPN has the address of your router: the split tunnel does not work in this network, turn it off"
+  set_list "split = false"
+  run_apply
+  assert_applied "a DNS server with the address of the router, full" "$FULL_ROUTES" "yes ~."
 }
 
 # 40 names, more than are asked at once, and a DNS that does not answer in time
@@ -1510,7 +1520,7 @@ test_second_uplink() {
   for settings in "split = true" "split = false"; do
     name="second uplink, $settings"
     own="$SPLIT_ROUTES" left="$(grep ppp0 <<<"$SPLIT_ROUTES")"
-    reason="no route of the list may cover the VPN gateway or the gateway of the local network"
+    reason="a route of the list or of another program leads there, remove that route"
     # Without the split tunnel the list is not used
     [[ "$settings" == *true ]] || reason="another program has a route for it there, remove that route"
     [[ "$settings" == *true ]] || own="$FULL_ROUTES" left="${FULL_ROUTES/$GATEWAY_ROUTE/$GATEWAY via 10.77.0.1 dev eth7 proto 213}"
@@ -1595,7 +1605,7 @@ test_gateway_in_tunnel() {
     set_list $'split = true\nroute = '"$subnet"
     run_apply
     assert_unchanged "the list covers the VPN gateway, $subnet" \
-      "ERROR:  $GATEWAY would be reached through ppp0: no route of the list may cover the VPN gateway or the gateway of the local network"
+      "ERROR:  $GATEWAY would be reached through ppp0: a route of the list or of another program leads there, remove that route"
     # Without the local address the gateway has no route of its own
     : >"$CASE/addresses"
     run_apply
@@ -1793,6 +1803,7 @@ test_too_many_routes() {
   assert_eq "9 routes for shared addresses: the old ones stay" "0  corp 10.3.0.9 git 10.3.0.8 9" \
     "$STATUS $OUT $(sed -nE 's/^address (corp|git)\S* (10\.3\.0\.[89])$/\1 \2/p' <<<"$APPLIED" | paste -sd' ') $(
       grep -c 'proto 213' <<<"$TABLE")"
+
 }
 
 # The profile file is read as the user, and its content is hostile
