@@ -2272,6 +2272,13 @@ test_split_command() {
   assert_contains "split on for a tunnel without the split mode: asks for a reconnect" \
     "reconnect: fortivpn down && fortivpn up work" "$OUT"
 
+  cli_setup
+  tunnel work active "legacy run-1"
+  cli split off
+  assert_eq "split off for a tunnel without the split mode and a file without the line: nothing is left to do" \
+    "0 The split tunnel of work is already off $CLI_PROFILES" "$STATUS $LOG$ERR$OUT $FILE"
+  cli split on
+
   # The mode of the run is fixed before the login
   tunnel work activating "legacy run-1"
   cli split off
@@ -2914,6 +2921,12 @@ $apply" "$STATUS$ERR $(tail -n 2 <<<"$OUT")"
   sed -i 's/corp\.example\.com/other.example.com/' "$STATE/lab/applied"
   check --json corp.example.com
   assert_eq "check, the file has the name, the tunnel does not" "false apply" "$(jq -r '"\(.listed) \(.fix)"' <<<"$OUT")"
+  : >"$SCRIPT_DIR/direct"
+  check corp.example.com
+  assert_eq "check as text, the file has the name, the tunnel has only the address" "0 Route now: through the VPN
+The tunnel does not use the name yet: applications do not ask the DNS of the VPN for it
+$apply" "$STATUS$ERR $(tail -n 3 <<<"$OUT")"
+  printf '%s\n' 10.2.0.10 10.0.0.10 >"$SCRIPT_DIR/direct"
 
   # No list in use. A direct route belongs to another network: neither adding nor applying would change it
   for mode in "managed run-1" "legacy run-1"; do

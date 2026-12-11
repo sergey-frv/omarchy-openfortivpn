@@ -194,7 +194,8 @@ read_state() {
   if [[ -e "$STATE_DIR/gateway" ]] && is_running "$1" active; then
     read -r GATEWAY LOCAL <"$STATE_DIR/gateway" || true
   fi
-  is_address "$GATEWAY" || fail "the profile '$1' is not connected in the managed mode"
+  is_address "$GATEWAY" ||
+    fail "the profile '$1' is not connected, or it connected without a split line: connect it again"
 
   SPLIT="" LIST=() ADDRESSES=()
   [[ -e "$STATE_DIR/applied" ]] || return 0
@@ -445,7 +446,8 @@ update_addresses() {
     if is_usable "$address"; then
       fresh+=("$address")
     else
-      warn "the address $address of $name is not used"
+      warn "the address $address of $name does not go through the VPN: it is reserved or belongs to the VPN gateway or\
+ your router"
     fi
   done
   read -ra known <<<"${ADDRESSES[$name]:-}"
@@ -529,8 +531,9 @@ find_gateway_hop() {
 
 # fail_covered <address>
 fail_covered() {
-  fail "$1 would be reached through $TUNNEL: no route of the list may cover the VPN gateway or the gateway of the local\
- network"
+  local reason="no route of the list may cover the VPN gateway or the gateway of the local network"
+  [[ "$SPLIT" == true ]] || reason="another program has a route for it there, remove that route"
+  fail "$1 would be reached through $TUNNEL: $reason"
 }
 
 # warn_bypass <subnet of the list>: names the routes of other programs inside the subnet, which win as the longer

@@ -629,6 +629,9 @@ test("checkRows: DNS, TCP and the route, each in words", () => {
   assert.deepEqual(route("vpn", false, "add"), {
     label: "Route", text: "through the VPN, but applications ask another DNS for the name: the list does not cover it", tone: "error"
   })
+  assert.deepEqual(route("vpn", false, "apply"), {
+    label: "Route", text: "through the VPN, but applications ask another DNS for the name: the tunnel does not use it yet", tone: "error"
+  })
   assert.deepEqual(route("direct", true, "apply"),
     { label: "Route", text: "direct: it is on the list, but the tunnel does not use this address yet", tone: "normal" })
   assert.equal(route("direct", false, "add").text, "direct, not through the VPN")

@@ -226,13 +226,16 @@ function checkRows(result, tr) {
   else rows.push({ label: "TCP", text: fill(t("check.tcpFailed", "no connection to %1: %2").replace("%2", function() { return result.tcp.error }), target), tone: "error" })
 
   var route = ""
-  if (result.path === "vpn" && result.listed === false)
+  var otherDns = result.path === "vpn" && result.listed === false
+  if (otherDns && result.fix === "apply")
+    route = t("check.routeNameNotApplied", "through the VPN, but applications ask another DNS for the name: the tunnel does not use it yet")
+  else if (otherDns)
     route = t("check.routeNoName", "through the VPN, but applications ask another DNS for the name: the list does not cover it")
   else if (result.path === "vpn") route = t("check.routeVpn", "through the VPN")
   else if (result.path === "direct" && result.fix === "apply")
     route = t("check.routeNotApplied", "direct: it is on the list, but the tunnel does not use this address yet")
   else if (result.path === "direct") route = t("check.routeDirect", "direct, not through the VPN")
-  if (route !== "") rows.push({ label: t("check.route", "Route"), text: route, tone: result.path === "vpn" && result.listed === false ? "error" : "normal" })
+  if (route !== "") rows.push({ label: t("check.route", "Route"), text: route, tone: otherDns ? "error" : "normal" })
   return rows
 }
 

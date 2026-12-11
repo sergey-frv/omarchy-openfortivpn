@@ -261,8 +261,9 @@ A name outside the list can have an address inside a listed subnet. Then the rou
 applications still look the name up in your usual DNS and may not find it. `check` says that the list does not cover the
 name, and suggests to add it in that case too.
 
-When the name is in the list already, but has just got a new address, `check` suggests `fortivpn routes apply` instead:
-it looks the addresses up at once.
+When the name is in the list already, but the tunnel does not use it yet, `check` suggests `fortivpn routes apply`
+instead: it applies the profile file and looks the addresses up at once. This happens when the name has just got a new
+address, or when you added it to the file by hand and have not applied the file.
 
 `check` takes a name, an IPv4 address, `host:port` or a URL. The port is 443 unless you give one, or 80 for `http://`.
 It needs a connected tunnel, works in the full tunnel too, and changes nothing. In the full tunnel it suggests no change

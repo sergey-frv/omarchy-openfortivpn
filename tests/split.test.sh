@@ -1151,6 +1151,7 @@ test_full_set() {
 }
 
 test_dns_answers() {
+  local unusable="does not go through the VPN: it is reserved or belongs to the VPN gateway or your router"
   new_split_case $'split = true\nroute = corp.example.com'
   set_answer 10.0.0.53 corp.example.com alias.example.com. 10.2.0.10 0.0.0.0 127.0.0.1 169.254.1.1 224.0.0.1 \
     "$GATEWAY" 192.0.2.1 10.2.0.10 '10.2.0.12; reboot' '10.2.0.a[$(echo x >&2)]' 2001:db8::1 999.1.1.1 1.2.3 -h 010.0.0.1
@@ -1161,7 +1162,7 @@ test_dns_answers() {
     $'split true\nroute corp.example.com\naddress corp.example.com 10.2.0.10' "$APPLIED"
   assert_eq "hostile answers: a warning for each address" \
     "0.0.0.0 127.0.0.1 169.254.1.1 224.0.0.1 $GATEWAY 192.0.2.1 999.1.1.1 010.0.0.1" \
-    "$(sed -nE 's/^WARN:   the address (.*) of corp\.example\.com is not used$/\1/p' <<<"$OUT" | paste -sd' ')"
+    "$(sed -nE "s/^WARN:   the address (.*) of corp\.example\.com $unusable\$/\1/p" <<<"$OUT" | paste -sd' ')"
 
   new_split_case $'split = true\nroute = corp.example.com'
   set_answer 10.0.0.54 corp.example.com 10.2.0.10
@@ -1502,13 +1503,16 @@ test_gateway_hop() {
 
 # The connection has the address of wlan0. eth7 becomes the better way to everything else
 test_second_uplink() {
-  local settings name own foreign left
+  local settings name own foreign left reason
   # The kernel lists the default routes by metric, the stub by text
   local BASE_ROUTES="${BASE_ROUTES/198.51.100.1 dev eth7 proto dhcp src 198.51.100.2 metric 700/10.77.0.1 dev eth7 proto dhcp src 10.77.0.2 metric 100}"
   BASE_ROUTES+=$'\n''10.77.0.0/24 dev eth7 proto kernel scope link src 10.77.0.2 metric 100'
   for settings in "split = true" "split = false"; do
     name="second uplink, $settings"
     own="$SPLIT_ROUTES" left="$(grep ppp0 <<<"$SPLIT_ROUTES")"
+    reason="no route of the list may cover the VPN gateway or the gateway of the local network"
+    # Without the split tunnel the list is not used
+    [[ "$settings" == *true ]] || reason="another program has a route for it there, remove that route"
     [[ "$settings" == *true ]] || own="$FULL_ROUTES" left="${FULL_ROUTES/$GATEWAY_ROUTE/$GATEWAY via 10.77.0.1 dev eth7 proto 213}"
     new_split_case "$settings"
     run_apply
@@ -1547,8 +1551,8 @@ test_second_uplink() {
     add_route "$GATEWAY dev ppp0 proto static"
     run_apply
     assert_eq "$name, a foreign route to the gateway through ppp0: fails" 1 "$STATUS"
-    assert_contains "$name, a foreign route to the gateway through ppp0: the reason" \
-      "ERROR:  $GATEWAY would be reached through ppp0" "$OUT"
+    assert_eq "$name, a foreign route to the gateway through ppp0: the reason" \
+      "ERROR:  $GATEWAY would be reached through ppp0: $reason" "$OUT"
   done
 }
 
@@ -1864,10 +1868,10 @@ test_arguments() {
   assert_eq "unknown command: nothing is called" "" "$(<"$CASE/calls")"
 
   run_split -- "$SPLIT" apply lab
-  assert_unchanged "a profile without a managed tunnel" "ERROR:  the profile 'lab' is not connected in the managed mode"
+  assert_unchanged "a profile without a managed tunnel" "ERROR:  the profile 'lab' is not connected, or it connected without a split line: connect it again"
   printf 'x\n' >"$CASE/run/work/gateway"
   run_apply
-  assert_unchanged "a broken state" "ERROR:  the profile 'work' is not connected in the managed mode"
+  assert_unchanged "a broken state" "ERROR:  the profile 'work' is not connected, or it connected without a split line: connect it again"
 
   # `fortivpn` and install.sh accept a name that starts with a dash
   new_start_case $'split = true\nroute = 10.1.0.0/16'
@@ -2271,12 +2275,12 @@ test_other_run() {
       remember
       set_list "split = false"
       run_split -- "$SPLIT" "$command" work
-      assert_unchanged "$name" "ERROR:  the profile 'work' is not connected in the managed mode"
+      assert_unchanged "$name" "ERROR:  the profile 'work' is not connected, or it connected without a split line: connect it again"
       assert_eq "$name: nothing is called" "" "$(<"$CASE/calls")"
     done
     rm -r "${CASE:?}/run/work"
     run_split -- "$SPLIT" "$command" work
-    assert_eq "$command without a state" "1 ERROR:  the profile 'work' is not connected in the managed mode" "$STATUS $OUT"
+    assert_eq "$command without a state" "1 ERROR:  the profile 'work' is not connected, or it connected without a split line: connect it again" "$STATUS $OUT"
   done
   new_applied_case
   remember
@@ -2287,7 +2291,7 @@ test_other_run() {
   assert_eq "refresh, nothing is applied" "1 ERROR:  nothing is applied to the tunnel of the profile 'work'" "$STATUS $OUT"
   new_up_case ""
   run_split -- "$SPLIT" apply work
-  assert_eq "apply, legacy" "1 ERROR:  the profile 'work' is not connected in the managed mode" "$STATUS $OUT"
+  assert_eq "apply, legacy" "1 ERROR:  the profile 'work' is not connected, or it connected without a split line: connect it again" "$STATUS $OUT"
 }
 
 # hold_lock <seconds>: another command that holds the lock, release_lock ends it early

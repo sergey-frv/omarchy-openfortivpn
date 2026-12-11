@@ -765,11 +765,11 @@ print_effect() {
     info "The profile file is not applied to the tunnel, apply it: fortivpn routes apply --profile $1"
     ;;
   *)
-    if [[ "$TUNNEL_MODE" == managed ]]; then
-      info "Applied to the tunnel"
-    else
-      info "It takes effect when $1 connects"
-    fi
+    case "$TUNNEL_MODE" in
+    managed) info "Applied to the tunnel" ;;
+    legacy) ;; # the file asks for no split tunnel, and the tunnel came up without one
+    *) info "It takes effect when $1 connects" ;;
+    esac
     ;;
   esac
 }
@@ -1183,8 +1183,10 @@ print_check() {
   case "$path" in
   vpn)
     printf 'Route now: through the VPN\n'
-    [[ "$LISTED" != false ]] ||
-      printf 'The list does not cover the name: applications do not ask the DNS of the VPN for it\n'
+    case "$LISTED $fix" in
+    "false apply") printf 'The tunnel does not use the name yet: applications do not ask the DNS of the VPN for it\n' ;;
+    "false "*) printf 'The list does not cover the name: applications do not ask the DNS of the VPN for it\n' ;;
+    esac
     ;;
   direct) printf 'Route now: direct, not through the VPN\n' ;;
   esac
