@@ -379,8 +379,8 @@ These stay:
 
 ## Development
 
-The plugin logic lives in `Model.js`, which runs without Qt. Its tests use the Node.js test runner; they also check
-the translations and the polkit rule:
+The plugin logic lives in `model/`, one file for each task, and runs without Qt. Its tests use the Node.js test runner;
+they also check the translations and the polkit rule:
 
 ```bash
 node --test tests/

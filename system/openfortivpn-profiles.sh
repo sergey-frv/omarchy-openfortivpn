@@ -42,7 +42,7 @@ ROUTE_LABEL_RE="[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
 ROUTE_NAME_RE="^($ROUTE_LABEL_RE\\.)+$ROUTE_LABEL_RE\$"
 ROUTE_NAME_MAX=253 # the longest name DNS can carry
 
-# The root script refuses a longer file. Model.js has the number of routes too
+# The root script refuses a longer file. model/Split.js has the number of routes too
 PROFILES_SIZE_MAX=65536 # bytes
 PROFILE_ROUTES_MAX=1024 # route lines of one profile
 

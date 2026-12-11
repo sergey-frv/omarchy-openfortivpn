@@ -4,13 +4,17 @@ import QtQuick.Layouts
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
-import "Model.js" as Model
+import "model/Check.js" as Check
+import "model/Labels.js" as Labels
+import "model/Profiles.js" as Profiles
+import "model/Split.js" as Split
+import "model/Values.js" as Values
 
 // OpenFortiVPN bar widget: a shield in the bar and a keyboard panel with the
 // tunnel state and the profiles, and with a screen of each profile's split
 // tunnel. Every action goes through the `fortivpn` CLI (see Service.qml).
 // Text from the CLI is untrusted: every Text here is PlainText, and
-// notifications go through Model.neutralizeMarkup.
+// notifications go through Strings.neutralizeMarkup.
 Panel {
   id: root
   moduleName: "sergey-frv.openfortivpn"
@@ -36,7 +40,7 @@ Panel {
   readonly property color selectedFill: bar ? Style.selectedFillFor(bar.foreground, Commons.Color.accent) : "transparent"
 
   readonly property string viewState: vpn.displayState
-  readonly property string stateText: Model.stateLabel(viewState, catalog.t)
+  readonly property string stateText: Labels.stateLabel(viewState, catalog.t)
   readonly property bool canDisconnect: vpn.installed && (viewState === "up" || viewState === "connecting" || viewState === "failed")
   readonly property var actionItems: {
     var items = []
@@ -45,7 +49,7 @@ Panel {
     if (viewState === "failed") items.push("log")
     return items
   }
-  readonly property var profileItems: vpn.installed ? Model.displayProfiles(vpn.profiles, vpn.profile) : []
+  readonly property var profileItems: vpn.installed ? Profiles.displayProfiles(vpn.profiles, vpn.profile) : []
   readonly property int navCount: actionItems.length + profileItems.length
 
   // The profile whose split tunnel screen replaces the list, "" for the list.
@@ -122,7 +126,7 @@ Panel {
   }
 
   function openRoutes(name) {
-    var target = Model.validProfile(name)
+    var target = Values.validProfile(name)
     if (target === "") return
     vpn.showRoutes(target)
     screenCursor = "split"
@@ -185,7 +189,7 @@ Panel {
   // Clicking the profile that is already up or connecting does nothing; the
   // row's Disconnect button is the way out. A failed profile is retried.
   function chooseProfile(name) {
-    var target = Model.validProfile(name)
+    var target = Values.validProfile(name)
     if (target === "") return
     if (target === vpn.profile && (viewState === "up" || viewState === "connecting")) return
     vpn.up(target)
@@ -340,7 +344,7 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    tooltipText: Model.tooltipText(root.viewState, vpn.profile, catalog.t)
+    tooltipText: Labels.tooltipText(root.viewState, vpn.profile, catalog.t)
     iconComponent: Component {
       Item {
         ShieldIcon {
@@ -455,7 +459,7 @@ Panel {
                     id: uptimeText
                     textFormat: Text.PlainText
                     anchors.centerIn: parent
-                    text: root.viewState === "up" ? Model.uptimeText(vpn.tunnelSince, root.nowSec) : ""
+                    text: root.viewState === "up" ? Labels.uptimeText(vpn.tunnelSince, root.nowSec) : ""
                     color: root.dim
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.body
@@ -776,7 +780,7 @@ Panel {
     PanelHero {
       width: parent.width
       title: root.screenProfile
-      meta: vpn.changing ? catalog.t("routes.changing") : (routesScreen.active ? root.stateText : Model.stateLabel("down", catalog.t))
+      meta: vpn.changing ? catalog.t("routes.changing") : (routesScreen.active ? root.stateText : Labels.stateLabel("down", catalog.t))
       foreground: root.foreground
       fontFamily: root.fontFamily
       iconComponent: Component {
@@ -804,7 +808,7 @@ Panel {
 
     MessageLabel {
       visible: text !== ""
-      text: Model.routesWarnings(vpn.routes, vpn.changeProfile === root.screenProfile ? vpn.changeWarnings : []).join("\n")
+      text: Split.routesWarnings(vpn.routes, vpn.changeProfile === root.screenProfile ? vpn.changeWarnings : []).join("\n")
       color: root.dim
     }
 
@@ -947,7 +951,7 @@ Panel {
           // Label and text of each row in turn
           model: {
             var cells = []
-            Model.checkRows(vpn.checkResult, catalog.t).forEach(function(row) {
+            Check.checkRows(vpn.checkResult, catalog.t).forEach(function(row) {
               cells.push({ text: row.label, tone: "" }, row)
             })
             return cells
