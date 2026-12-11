@@ -518,8 +518,8 @@ test_edit_split() {
     "${EDITED/split=true/split=false}"
   assert_edit "split on in a file with CRLF" $'work | a |\r\nsplit = false\r\n' \
     'edit profiles_set_split "$1" work true' $'work | a |\r\nsplit = true\r\n'
-  assert_edit "split off without a split line" $'work | a |\r\n' \
-    'edit profiles_set_split "$1" work false' $'work | a |\r\nsplit = false\r\n'
+  assert_same "split off without a split line: nothing to change" $'work | a |\r\n' \
+    'edit profiles_set_split "$1" work false'
   assert_same "split on when it is on: nothing to change" "$EDITED" 'edit profiles_set_split "$1" work true'
   assert_edit_error "split with another value" "$EDITED" 'edit profiles_set_split "$1" work yes' \
     "invalid split 'yes': expected true or false"

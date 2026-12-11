@@ -415,7 +415,7 @@ profiles_remove_route() {
 }
 
 # profiles_set_split <file> <profile> true|false: changes the split line of the profile, or adds one after the
-# profile line. Nothing changes when the profile has the value
+# profile line. Nothing changes when the profile has the value; without a split line it is false
 profiles_set_split() {
   local index
   profiles_load "$1" "$2" || return 1
@@ -423,7 +423,7 @@ profiles_set_split() {
     PROFILES_ERROR="invalid split '${3//[[:cntrl:]]/?}': expected true or false"
     return 1
   fi
-  [[ "$PROFILE_SPLIT" != "$3" ]] || return 0
+  [[ "${PROFILE_SPLIT:-false}" != "$3" ]] || return 0
 
   if [[ -n "$PROFILE_SPLIT" ]]; then
     # The line is checked: besides the value it holds only split, = and whitespace
