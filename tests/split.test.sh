@@ -753,11 +753,14 @@ BASE_ROUTES='10.0.0.2 dev ppp0 proto kernel scope link src 10.0.0.1
 blackhole 10.99.0.0/16 proto static
 default via 192.0.2.1 dev wlan0 proto dhcp src 192.0.2.2 metric 600
 default via 198.51.100.1 dev eth7 proto dhcp src 198.51.100.2 metric 700'
-DNS_ROUTES='10.0.0.53 dev ppp0 proto 213 scope link
-10.0.0.54 dev ppp0 proto 213 scope link'
+GATEWAY_ROUTE="$GATEWAY via 192.0.2.1 dev wlan0 proto 213"
+# The routes of every split tunnel
+SPLIT_ROUTES="10.0.0.53 dev ppp0 proto 213 scope link
+10.0.0.54 dev ppp0 proto 213 scope link
+$GATEWAY_ROUTE"
 FULL_ROUTES="0.0.0.0/1 dev ppp0 proto 213 scope link
 128.0.0.0/1 dev ppp0 proto 213 scope link
-$GATEWAY via 192.0.2.1 dev wlan0 proto 213"
+$GATEWAY_ROUTE"
 
 make_stubs() {
   local tool
@@ -792,7 +795,7 @@ fi
 STUB
 
   # The routing table is the file routes, in the format of `ip route show`. `route get … from` runs in parallel, so it
-  # is no numbered call
+  # is no numbered call. The file addresses holds "<interface> <address>" of the physical interfaces
   cat >"$STUBS/ip" <<'STUB'
 #!/bin/bash
 if [[ "$*" == *" from "* ]]; then source "${0%/*}/common"; else source "${0%/*}/step"; fi
@@ -800,6 +803,12 @@ die() { echo "RTNETLINK answers: $1" >&2; exit 2; }
 if [[ "$*" == "-4 -o addr show dev ppp0" ]]; then
   [[ -n "${NO_ADDRESS:-}" ]] ||
     echo '7: ppp0    inet 10.0.0.1 peer 10.0.0.2/32 scope global ppp0\       valid_lft forever preferred_lft forever'
+  exit
+fi
+if [[ "$*" == "-4 -o addr show to "* ]]; then
+  while read -r device address; do
+    [[ "$address" != "$6" ]] || printf '3: %s    inet %s/24 scope global dynamic %s\\   valid_lft 1sec\n' "$device" "$6" "$device"
+  done <"$CASE/addresses"
   exit
 fi
 [[ "$1 $2" == "-4 route" ]] || die "Invalid argument"
@@ -1018,7 +1027,8 @@ new_split_case() {
   set_unit work active "$RUN"
   echo "ESTAB 0 0 192.0.2.2:40000 $GATEWAY:443 users:((\"openfortivpn\",pid=4001,fd=7))" >"$CASE/sockets"
   printf 'alice\n%s\n' "$CASE/profiles.conf" >"$CASE/etc/split-source"
-  printf '%s\n' "$GATEWAY" >"$CASE/run/work/gateway"
+  printf '%s\n' "$GATEWAY 192.0.2.2" >"$CASE/run/work/gateway"
+  printf '%s\n' "wlan0 192.0.2.2" "eth7 198.51.100.2" >"$CASE/addresses"
   printf '%s\n' "$GATEWAY" >"$CASE/gateway"
   with_routes >"$CASE/routes"
   printf '%s\n' 10.0.0.53 10.0.0.54 >"$CASE/dns"
@@ -1096,7 +1106,7 @@ route = files.example.net'
 LIST_ROUTES="10.1.0.0/16 dev ppp0 proto 213 scope link
 198.51.100.77 dev ppp0 proto 213 scope link
 198.51.100.78 dev ppp0 proto 213 scope link
-$DNS_ROUTES"
+$SPLIT_ROUTES"
 LIST_DNS="no ~corp.example.com ~files.example.net"
 NO_ADDRESS_FILES="WARN:   files.example.net has no address: only DNS lookups for it and its subdomains use the VPN"
 
@@ -1124,8 +1134,8 @@ address corp.example.com 10.2.0.11' "$APPLIED"
   assert_eq "split: the state is readable for everyone" 644 "$(stat -c %a "$CASE/run/work/applied")"
   assert_eq "split: no temporary file is left" $'applied\ngateway\nmode' "$(ls -A "$CASE/run/work")"
   assert_contains "split: the cache is flushed" "resolvectl flush-caches" "$CALLS"
-  assert_eq "split: default-route, the routes to the DNS servers, the list, the domains" \
-    "default-route 10.0.0.53 10.0.0.54 10.1.0.0/16 198.51.100.77 198.51.100.78 10.2.0.10 10.2.0.11 domain default-route flush-caches" \
+  assert_eq "split: default-route, the routes to the gateway and the DNS servers, the list, the domains" \
+    "default-route $GATEWAY 10.0.0.53 10.0.0.54 10.1.0.0/16 198.51.100.77 198.51.100.78 10.2.0.10 10.2.0.11 domain default-route flush-caches" \
     "$(sed -E 's/^resolvectl (-- )?([^ ]+).*/\2/; s/^ip -4 route add ([^ ]+).*/\1/' <<<"$CALLS" | paste -sd' ')"
 
   run_apply
@@ -1136,12 +1146,12 @@ $CORP_ROUTES" "$LIST_DNS" "$NO_ADDRESS_FILES"
   set_list $'split = true\nroute = 10.1.0.0/16'
   run_apply
   assert_applied "a shorter list: routes and domains removed" "10.1.0.0/16 dev ppp0 proto 213 scope link
-$DNS_ROUTES" "no "
+$SPLIT_ROUTES" "no "
   assert_eq "a shorter list: the state" $'split true\nroute 10.1.0.0/16' "$APPLIED"
 
   new_split_case $'split = true'
   run_apply
-  assert_applied "an empty list" "$DNS_ROUTES" "no "
+  assert_applied "an empty list" "$SPLIT_ROUTES" "no "
   assert_eq "an empty list: the state" "split true" "$APPLIED"
 
   new_split_case $'split = true\nroute = 10.1.0.0/16\nroute = corp.example.com\nroute = 10.1.0.0/16\nroute = corp.example.com'
@@ -1149,7 +1159,7 @@ $DNS_ROUTES" "no "
   run_apply
   assert_applied "repeated lines" "10.1.0.0/16 dev ppp0 proto 213 scope link
 10.2.0.10 dev ppp0 proto 213 scope link
-$DNS_ROUTES" "no ~corp.example.com"
+$SPLIT_ROUTES" "no ~corp.example.com"
   assert_eq "repeated lines: an address is written once" 1 "$(grep -c ^address <<<"$APPLIED")"
 
   # resolvectl breaks the line of the old domains at 80 characters
@@ -1204,7 +1214,7 @@ test_dns_answers() {
     "$GATEWAY" 192.0.2.1 10.2.0.10 '10.2.0.12; reboot' '10.2.0.a[$(echo x >&2)]' 2001:db8::1 999.1.1.1 1.2.3 -h 010.0.0.1
   run_apply
   assert_eq "hostile answers: only the good address is used" \
-    "0 $(with_routes "10.2.0.10 dev ppp0 proto 213 scope link" "$DNS_ROUTES")" "$STATUS $TABLE"
+    "0 $(with_routes "10.2.0.10 dev ppp0 proto 213 scope link" "$SPLIT_ROUTES")" "$STATUS $TABLE"
   assert_eq "hostile answers: the state" \
     $'split true\nroute corp.example.com\naddress corp.example.com 10.2.0.10' "$APPLIED"
   assert_eq "hostile answers: a warning for each address" \
@@ -1224,7 +1234,7 @@ test_dns_answers() {
   set_answer 10.0.0.53 corp.example.com 10.2.0.10
   run_apply DIG_LOST=2
   assert_applied "the first queries are lost: the address is found" "10.2.0.10 dev ppp0 proto 213 scope link
-$DNS_ROUTES" "no ~corp.example.com"
+$SPLIT_ROUTES" "no ~corp.example.com"
   assert_eq "the first queries are lost: both servers, then the first one again" "10.0.0.53 10.0.0.54 10.0.0.53" \
     "$(asked_servers)"
   run_apply DIG_LOST=2
@@ -1246,23 +1256,23 @@ $DNS_ROUTES" "no ~corp.example.com"
   set_answer 10.0.0.54 corp.example.com 10.2.0.11
   run_apply
   assert_applied "a new address: the old one stays" "$CORP_ROUTES
-$DNS_ROUTES" "no ~corp.example.com"
+$SPLIT_ROUTES" "no ~corp.example.com"
   rm -r "${CASE:?}/dns.d/10.0.0.54"
   run_apply
   assert_applied "silent DNS: the addresses stay" "$CORP_ROUTES
-$DNS_ROUTES" "no ~corp.example.com"
+$SPLIT_ROUTES" "no ~corp.example.com"
   set_list $'split = false\nroute = corp.example.com'
   run_apply
   assert_applied "full tunnel after that" "$FULL_ROUTES" "yes ~."
   set_list $'split = true\nroute = corp.example.com'
   run_apply
   assert_applied "split again, silent DNS: the addresses are back" "$CORP_ROUTES
-$DNS_ROUTES" "no ~corp.example.com"
+$SPLIT_ROUTES" "no ~corp.example.com"
   set_list $'split = true\nroute = other.example.com'
   apply_silent
   set_list $'split = true\nroute = corp.example.com'
   apply_silent
-  assert_applied "the name was removed meanwhile: its addresses are forgotten" "$DNS_ROUTES" "no ~corp.example.com" \
+  assert_applied "the name was removed meanwhile: its addresses are forgotten" "$SPLIT_ROUTES" "no ~corp.example.com" \
     "${NO_ADDRESS_FILES/files.example.net/corp.example.com}"
 
   # A known address that became the physical gateway
@@ -1330,12 +1340,14 @@ test_dns_servers() {
 
   set_list $'split = true\nroute = 10.1.0.0/16'
   run_apply
-  assert_applied "no names and no DNS servers" "10.1.0.0/16 dev ppp0 proto 213 scope link" "no "
+  assert_applied "no names and no DNS servers" "10.1.0.0/16 dev ppp0 proto 213 scope link
+$GATEWAY_ROUTE" "no "
 
   new_split_case 'split = true'
   printf '%s\n' 2001:db8::53 10.0.0.53 127.0.0.1 10.0.0.54#dns.example.com >"$CASE/dns"
   run_apply
-  assert_applied "servers that are no plain IPv4 address are ignored" "10.0.0.53 dev ppp0 proto 213 scope link" "no "
+  assert_applied "servers that are no plain IPv4 address are ignored" "10.0.0.53 dev ppp0 proto 213 scope link
+$GATEWAY_ROUTE" "no "
 }
 
 # 40 names, more than are asked at once, and a DNS that does not answer in time
@@ -1384,7 +1396,9 @@ test_dns_parallel() {
 }
 
 test_transitions() {
+  # Without the route to the gateway: the interface of the connection was gone for a moment
   new_applied_case
+  sed -i "/^$GATEWAY /d" "$CASE/routes"
   set_list "${LIST/true/false}"
   run_apply
   assert_applied "split to full" "$FULL_ROUTES" "yes ~."
@@ -1395,10 +1409,16 @@ test_transitions() {
     "$(awk '/^ip/ {print $4} /^resolvectl/ {print "dns"}' <<<"$CALLS" | uniq | paste -sd' ')"
 
   set_list "$LIST"
+  cp "$CASE/routes" "$CASE/full"
   run_apply
   assert_applied "full to split" "$LIST_ROUTES
 $CORP_ROUTES" "$LIST_DNS" "$NO_ADDRESS_FILES"
-  assert_eq "full to split: the halves go before the gateway route" "0.0.0.0/1 128.0.0.0/1 $GATEWAY" \
+  assert_eq "full to split: the gateway route stays" "0.0.0.0/1 128.0.0.0/1" \
+    "$(awk '$4 == "del" {print $5}' <<<"$CALLS" | paste -sd' ')"
+  cp "$CASE/full" "$CASE/routes"
+  : >"$CASE/addresses"
+  run_apply
+  assert_eq "full to split, the local address is gone: the halves go before the gateway route" "0.0.0.0/1 128.0.0.0/1 $GATEWAY" \
     "$(awk '$4 == "del" {print $5}' <<<"$CALLS" | paste -sd' ')"
 
   # The physical gateway changed while the full tunnel was up
@@ -1443,7 +1463,7 @@ test_foreign_routes() {
   run_apply
   assert_applied "foreign route for an address from DNS" "$route
 10.2.0.11 dev ppp0 proto 213 scope link
-$DNS_ROUTES" "no ~corp.example.com" "WARN:   10.2.0.10 of corp.example.com already has another route: $route"
+$SPLIT_ROUTES" "no ~corp.example.com" "WARN:   10.2.0.10 of corp.example.com already has another route: $route"
   assert_eq "foreign route for an address from DNS: not in the state" "address corp.example.com 10.2.0.11" \
     "$(grep ^address <<<"$APPLIED")"
 
@@ -1463,7 +1483,7 @@ $DNS_ROUTES" "no ~corp.example.com" "WARN:   10.2.0.10 of corp.example.com alrea
   run_split -- true
   route="$TABLE"
   run_apply
-  assert_eq "two foreign routes, the one through ppp0 is in use" "0 $(sort <<<"$route"$'\n'"$DNS_ROUTES")" \
+  assert_eq "two foreign routes, the one through ppp0 is in use" "0 $(sort <<<"$route"$'\n'"$SPLIT_ROUTES")" \
     "$STATUS $(sort <<<"$TABLE")"
 
   # Already through ppp0: used, and left when the list no longer needs it
@@ -1472,11 +1492,11 @@ $DNS_ROUTES" "no ~corp.example.com" "WARN:   10.2.0.10 of corp.example.com alrea
   add_route "$route"
   run_apply
   assert_applied "a route through ppp0 exists" "$route
-$DNS_ROUTES" "no "
+$SPLIT_ROUTES" "no "
   set_list "split = true"
   run_apply
   assert_applied "a route through ppp0 exists: it is not removed" "$route
-$DNS_ROUTES" "no "
+$SPLIT_ROUTES" "no "
 
   route="$GATEWAY via 192.0.2.1 dev wlan0 proto static"
   new_split_case "split = false"
@@ -1487,7 +1507,7 @@ $route" "yes ~."
   set_list "split = true"
   run_apply
   assert_applied "a gateway route with the same next hop exists: it is not removed" "$route
-$DNS_ROUTES" "no "
+$(grep ppp0 <<<"$SPLIT_ROUTES")" "no "
 
   route="$GATEWAY via 192.0.2.9 dev wlan0 proto static"
   new_split_case "split = false"
@@ -1511,7 +1531,11 @@ test_gateway_hop() {
   assert_eq "the gateway is behind another router: refresh changes nothing" "0  " "$STATUS $OUT $CALLS"
   sed -i '/^203\.0\.113\.0\/24 /d' "$CASE/routes"
   run_split -- "$SPLIT" refresh work
-  assert_contains "the route of that router is gone: refresh follows the next best one" \
+  assert_contains "the route of that router is gone: refresh follows the next best one of the interface" \
+    "$GATEWAY_ROUTE" "$STATUS $TABLE"
+  : >"$CASE/addresses"
+  run_split -- "$SPLIT" refresh work
+  assert_contains "the local address is gone: refresh follows the next best one of all" \
     "$GATEWAY dev eth7 proto 213" "$STATUS $TABLE"
 
   # The default router is in no network of the computer, and the gateway is behind another one
@@ -1534,6 +1558,66 @@ test_gateway_hop() {
   assert_eq "the gateway is in the local network, no default route: succeeds" "0 " "$STATUS $OUT"
 }
 
+# The connection has the address of wlan0. eth7 becomes the better way to everything else
+test_second_uplink() {
+  local settings name own foreign left
+  # The kernel lists the default routes by metric, the stub by text
+  local BASE_ROUTES="${BASE_ROUTES/198.51.100.1 dev eth7 proto dhcp src 198.51.100.2 metric 700/10.77.0.1 dev eth7 proto dhcp src 10.77.0.2 metric 100}"
+  BASE_ROUTES+=$'\n''10.77.0.0/24 dev eth7 proto kernel scope link src 10.77.0.2 metric 100'
+  for settings in "split = true" "split = false"; do
+    name="second uplink, $settings"
+    own="$SPLIT_ROUTES" left="$(grep ppp0 <<<"$SPLIT_ROUTES")"
+    [[ "$settings" == *true ]] || own="$FULL_ROUTES" left="${FULL_ROUTES/$GATEWAY_ROUTE/$GATEWAY via 10.77.0.1 dev eth7 proto 213}"
+    new_split_case "$settings"
+    run_apply
+    assert_eq "$name: the gateway stays behind wlan0" "0  $(sort <<<"$own")" "$STATUS $OUT $(grep 213 <<<"$TABLE")"
+    run_split -- "$SPLIT" refresh work
+    assert_eq "$name: refresh changes nothing" "0  " "$STATUS $OUT $CALLS"
+
+    printf '%s\n' "eth7 192.0.2.2" "wlan0 192.0.2.2" >"$CASE/addresses"
+    run_split -- "$SPLIT" refresh work
+    assert_eq "$name: eth7 gets the same address, refresh changes nothing" "0  " "$STATUS $OUT $CALLS"
+    echo "wlan0 192.0.2.2" >"$CASE/addresses"
+
+    sed -i "/^$GATEWAY /d; /^default .* wlan0 /s/\$/ linkdown/" "$CASE/routes"
+    run_split -- "$SPLIT" refresh work
+    assert_eq "$name: wlan0 has no carrier" "0  $(sort <<<"$left")" "$STATUS $OUT $(grep 213 <<<"$TABLE")"
+    sed -i '/^default /s/ linkdown$//' "$CASE/routes"
+    run_split -- "$SPLIT" refresh work
+    assert_eq "$name: the carrier is back" "0  $(sort <<<"$own")" "$STATUS $OUT $(grep 213 <<<"$TABLE" | sort)"
+    sed -i '/^default .* wlan0 /d' "$CASE/routes"
+    run_split -- "$SPLIT" refresh work
+    assert_eq "$name: wlan0 has lost its default route, refresh changes nothing" "0  " "$STATUS $OUT $CALLS"
+    echo "eth7 10.77.0.2" >"$CASE/addresses"
+    run_split -- "$SPLIT" refresh work
+    assert_eq "$name: the address is gone" "0  $(sort <<<"$left")" "$STATUS $OUT $(grep 213 <<<"$TABLE")"
+
+    # A state without the local address
+    new_split_case "$settings"
+    echo "$GATEWAY" >"$CASE/run/work/gateway"
+    run_apply
+    assert_eq "$name, the local address is not known" "0  $(sort <<<"$left")" "$STATUS $OUT $(grep 213 <<<"$TABLE")"
+    run_split -- "$SPLIT" down work
+    assert_eq "$name, the local address is not known: down" "0  " "$STATUS $OUT $(grep 213 <<<"$TABLE")"
+
+    # Another program has a route to the gateway, through another interface
+    foreign="$GATEWAY via 10.77.0.1 dev eth7 proto static"
+    new_split_case "$settings"
+    add_route "$foreign"
+    run_apply
+    assert_eq "$name, a foreign route to the gateway: it stays the only one" "0  $foreign" \
+      "$STATUS $OUT $(grep "^$GATEWAY " <<<"$TABLE")"
+    run_split -- "$SPLIT" down work
+    assert_eq "$name, a foreign route to the gateway: down leaves it" "0  $(with_routes "$foreign")" "$STATUS $OUT $TABLE"
+    new_split_case "$settings"
+    add_route "$GATEWAY dev ppp0 proto static"
+    run_apply
+    assert_eq "$name, a foreign route to the gateway through ppp0: fails" 1 "$STATUS"
+    assert_contains "$name, a foreign route to the gateway through ppp0: the reason" \
+      "ERROR:  $GATEWAY would be reached through ppp0" "$OUT"
+  done
+}
+
 # A longer prefix wins over the subnet of the list
 test_exceptions() {
   local bypass="WARN:   a part of 10.3.0.0/16 has another route and bypasses the VPN:"
@@ -1548,7 +1632,7 @@ test_exceptions() {
 10.3.6.0/24 dev ppp0 proto static
 10.3.0.0/16 dev ppp0 proto 213 scope link
 10.4.0.0/16 dev ppp0 proto 213 scope link
-$DNS_ROUTES" "no " "$bypass 10.3.5.0/24 via 192.0.2.9 dev wlan0"
+$SPLIT_ROUTES" "no " "$bypass 10.3.5.0/24 via 192.0.2.9 dev wlan0"
   add_route "blackhole 10.3.7.0/24 proto static"
   run_apply
   assert_eq "two foreign routes inside a subnet of the list: one warning" \
@@ -1571,7 +1655,7 @@ test_own_address() {
   run_apply
   assert_applied "an address of the computer in the list" "$(
     printf '%s dev ppp0 proto 213 scope link\n' 10.9.0.10 10.9.0.1 10.0.0.1 192.0.2.2)
-$DNS_ROUTES" "no ~corp.example.com" "WARN:   10.9.0.10 is an address of this computer and does not go through the VPN
+$SPLIT_ROUTES" "no ~corp.example.com" "WARN:   10.9.0.10 is an address of this computer and does not go through the VPN
 WARN:   10.0.0.1 is an address of this computer and does not go through the VPN"
 }
 
@@ -1585,6 +1669,13 @@ test_gateway_in_tunnel() {
     run_apply
     assert_unchanged "the list covers the VPN gateway, $subnet" \
       "ERROR:  $GATEWAY would be reached through ppp0: no route of the list may cover the VPN gateway or the gateway of the local network"
+    # Without the local address the gateway has no route of its own
+    : >"$CASE/addresses"
+    run_apply
+    assert_eq "the list covers the VPN gateway, $subnet, the local address is gone" 1 "$STATUS"
+    assert_contains "the list covers the VPN gateway, $subnet, the local address is gone: the reason" \
+      "ERROR:  $GATEWAY would be reached through ppp0" "$OUT"
+    echo "wlan0 192.0.2.2" >"$CASE/addresses"
   done
   set_list $'split = true\nroute = 192.0.2.0/25'
   run_apply
@@ -1753,10 +1844,10 @@ failing_call() (
 )
 
 test_too_many_routes() {
-  # The longest list a profile may have: it must fit together with the DNS servers
+  # The longest list a profile may have: it must fit together with the DNS servers and the gateway
   new_split_case "split = true$(printf '\nroute = 10.8.%s' {0..3}.{0..255})"
   run_split -- bash -c 'source "$1"; run() { :; }; main apply work' split-test "$SPLIT"
-  assert_eq "1024 routes and the DNS servers" "0 " "$STATUS $OUT"
+  assert_eq "1024 routes, the DNS servers and the gateway" "0 " "$STATUS $OUT"
 
   new_split_case $'split = true\nroute = corp.example.com\nroute = 10.1.0.0/16'
   set_answer 10.0.0.53 corp.example.com 10.2.0.10 10.2.0.11
@@ -1766,7 +1857,7 @@ test_too_many_routes() {
   assert_unchanged "more routes than allowed" "ERROR:  the list needs more than 4 routes"
 
   # Addresses that left DNS make room for the list and for what DNS says now, the oldest first
-  local few='source "$1"; MAX_ROUTES=8; main "$2" work'
+  local few='source "$1"; MAX_ROUTES=9; main "$2" work'
   new_split_case $'split = true\nroute = corp.example.com\nroute = git.example.com'
   printf '%s\n' "split true" "route corp.example.com" "route git.example.com" \
     "address corp.example.com 10.3.0."{1..5} "address git.example.com 10.4.0.1" >"$CASE/run/work/applied"
@@ -1774,7 +1865,7 @@ test_too_many_routes() {
   set_answer 10.0.0.53 git.example.com 10.4.0.2
   run_split -- bash -c "$few" split-test "$SPLIT" refresh
   assert_applied "old addresses make room" "$(printf '%s dev ppp0 proto 213 scope link\n' 10.3.0.{2,3,4,5,6} 10.4.0.2)
-$DNS_ROUTES" "no ~corp.example.com ~git.example.com"
+$SPLIT_ROUTES" "no ~corp.example.com ~git.example.com"
   assert_eq "old addresses make room: the state" "10.3.0.3 10.3.0.4 10.3.0.5 10.3.0.2 10.3.0.6 10.4.0.2" \
     "$(awk '$1 == "address" {print $3}' <<<"$APPLIED" | paste -sd' ')"
   set_list $'split = true\nroute = corp.example.com\nroute = git.example.com'"$(printf '\nroute = 10.1%d.0.0/16' {1..3})"
@@ -1784,7 +1875,7 @@ $DNS_ROUTES" "no ~corp.example.com ~git.example.com"
   remember
   set_answer 10.0.0.53 git.example.com 10.4.0.3 10.4.0.4
   run_split -- bash -c "$few" split-test "$SPLIT" refresh
-  assert_unchanged "the list and the current addresses are too many" "ERROR:  the list needs more than 8 routes"
+  assert_unchanged "the list and the current addresses are too many" "ERROR:  the list needs more than 9 routes"
 
   # Names that share their addresses, also with the list, share the routes too
   new_split_case $'split = true\nroute = corp.example.com\nroute = git.example.com\nroute = 10.3.0.1'
@@ -1793,7 +1884,7 @@ $DNS_ROUTES" "no ~corp.example.com ~git.example.com"
   set_answer 10.0.0.53 corp.example.com 10.3.0.{1,2,3,4}
   set_answer 10.0.0.53 git.example.com 10.3.0.{1,2,3,4}
   run_split -- bash -c "$few" split-test "$SPLIT" apply
-  assert_eq "8 routes for shared addresses: the old ones stay" "0  corp 10.3.0.9 git 10.3.0.8 8" \
+  assert_eq "9 routes for shared addresses: the old ones stay" "0  corp 10.3.0.9 git 10.3.0.8 9" \
     "$STATUS $OUT $(sed -nE 's/^address (corp|git)\S* (10\.3\.0\.[89])$/\1 \2/p' <<<"$APPLIED" | paste -sd' ') $(
       grep -c 'proto 213' <<<"$TABLE")"
   # An old address that another name still uses makes no room
@@ -1891,7 +1982,7 @@ test_arguments() {
   assert_eq "the profile -work: prepare" "0 managed" "$STATUS $OUT"
   run_split -- "$SPLIT" up -work
   assert_applied "the profile -work: up" "10.1.0.0/16 dev ppp0 proto 213 scope link
-$DNS_ROUTES" "no "
+$SPLIT_ROUTES" "no "
   run_split -- "$SPLIT" down -work
   assert_eq "the profile -work: down" "0  $(with_routes) " "$STATUS $OUT $TABLE $(ls "$CASE/run")"
 }
@@ -1899,7 +1990,7 @@ $DNS_ROUTES" "no "
 # assert_gateway <name> <expected output> [VAR=value]: find_gateway with the lines of stdin as the output of ss
 assert_gateway() {
   cat >"$CASE/sockets"
-  run_split "${@:3}" -- bash -c 'source "$1"; find_gateway work; echo "$GATEWAY"' split-test "$SPLIT"
+  run_split "${@:3}" -- bash -c 'source "$1"; find_gateway work; echo "$GATEWAY $LOCAL"' split-test "$SPLIT"
   assert_eq "$1" "$2" "$STATUS $OUT"
 }
 
@@ -1908,8 +1999,9 @@ test_find_gateway() {
   local none="1 ERROR:  openfortivpn of the profile 'work' has no connection to a VPN gateway"
   new_split_case "split = true"
 
-  assert_gateway "the connection of openfortivpn" "0 $GATEWAY" <<<"$vpn"
-  assert_gateway "loopback, other states, other processes and IPv6 are skipped" "0 $GATEWAY" <<SOCKETS
+  assert_gateway "the connection of openfortivpn" "0 $GATEWAY 192.0.2.2" <<<"$vpn"
+  assert_gateway "the connection is bound to an interface" "0 $GATEWAY 192.0.2.2" <<<"${vpn/:40000/%wlan0:40000}"
+  assert_gateway "loopback, other states, other processes and IPv6 are skipped" "0 $GATEWAY 192.0.2.2" <<SOCKETS
 ESTAB 0 0 127.0.0.1:8020 127.0.0.1:41000 users:(("openfortivpn",pid=4001,fd=5))
 SYN-SENT 0 1 192.0.2.2:40001 198.51.100.11:443 users:(("openfortivpn",pid=4001,fd=8))
 ESTAB 0 0 192.0.2.2:40002 198.51.100.12:443
@@ -1920,7 +2012,7 @@ ESTAB 0 0 192.0.2.2:40006 198.51.100.16:443 users:(("a b\",pid=4001,",pid=5002,f
 ESTAB 0 0 [2001:db8::2]:40007 [2001:db8::5]:443 users:(("openfortivpn",pid=4001,fd=9))
 $vpn
 SOCKETS
-  assert_gateway "two connections to the gateway" "0 $GATEWAY" <<<"$vpn"$'\n'"${vpn/40000/40001}"
+  assert_gateway "two connections to the gateway" "0 $GATEWAY 192.0.2.2" <<<"$vpn"$'\n'"${vpn/40000/40001}"
   assert_gateway "connections to two addresses" \
     "1 ERROR:  openfortivpn of the profile 'work' is connected to several addresses" \
     <<<"$vpn"$'\n'"${vpn/$GATEWAY/203.0.113.6}"
@@ -2117,7 +2209,7 @@ test_up() {
   run_split -- "$SPLIT" up work
   assert_applied "up, split" "$LIST_ROUTES
 $CORP_ROUTES" "$LIST_DNS" "$NO_ADDRESS_FILES"
-  assert_eq "up, split: the state" "applied gateway mode $GATEWAY split true" \
+  assert_eq "up, split: the state" "applied gateway mode $GATEWAY 192.0.2.2 split true" \
     "$(cd "$CASE/run/work" && echo *) $(<"$CASE/run/work/gateway") $(head -n 1 <<<"$APPLIED")"
   assert_eq "up, split: the filter and default-route first" \
     $'sysctl -qw net.ipv4.conf.ppp0.rp_filter=2\nresolvectl -- default-route ppp0 no' "$(head -n 2 <<<"$CALLS")"
@@ -2154,7 +2246,7 @@ $CORP_ROUTES" "$LIST_DNS" "$NO_ADDRESS_FILES"
   new_up_case "split = true"
   run_split -- bash -c '
     source "$1"
-    use_profile() { read -r address <"$RUN_DIR/work/gateway" && echo "read after gateway $address"; exit 0; }
+    use_profile() { read -r address _ <"$RUN_DIR/work/gateway" && echo "read after gateway $address"; exit 0; }
     main up work' split-test "$SPLIT"
   assert_eq "up reads the file after it has written gateway" "0 read after gateway $GATEWAY" "$STATUS $OUT"
 }
@@ -2200,7 +2292,7 @@ $CORP_ROUTES
   run_split -- "$SPLIT" refresh work
   assert_contains "refresh, full: the gateway route follows the physical gateway" \
     "$GATEWAY via 192.0.2.77 dev wlan0 proto 213" "$STATUS $TABLE"
-  sed -i '/^default/d' "$CASE/routes"
+  sed -i "/^default/d; /^$GATEWAY /d" "$CASE/routes"
   run_split -- true
   remember
   run_split -- "$SPLIT" refresh work
@@ -2245,6 +2337,7 @@ test_down() {
   assert_eq "down, a route is gone before its turn" "0 $(with_routes)" "$STATUS $TABLE"
   new_split_case $'split = true'
   echo 10.0.0.53 >"$CASE/dns"
+  : >"$CASE/addresses"
   run_apply
   run_split FAIL_AT=1 -- "$SPLIT" down work
   assert_eq "down, a route cannot be removed" "1 ERROR:  cannot remove the routes 10.0.0.53" "$STATUS $OUT"
@@ -2432,6 +2525,7 @@ test_dns_parallel
 test_transitions
 test_foreign_routes
 test_gateway_hop
+test_second_uplink
 test_exceptions
 test_own_address
 test_gateway_in_tunnel

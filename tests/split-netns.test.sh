@@ -7,10 +7,10 @@
 # No root is needed. Exit code 77: skipped, the line SKIP names the reason.
 #
 #                      ┌─ phys0 ── p0   "physical": the local network, the internet and the VPN gateway
-#   the tested machine ┤
-#                      └─ ppp0 ─── t0   "vpn": the corporate network
+#   the tested machine ┼─ ppp0 ─── t0   "vpn": the corporate network
+#                      └─ cable0 ─ c0   "cable": a second way to the internet, in test_second_uplink only
 #
-# Both ends answer on every address, so a packet that takes the wrong way is not lost: the answer names the end, and
+# All ends answer on every address, so a packet that takes the wrong way is not lost: the answer names the end, and
 # the end counts it. resolvectl, systemctl and setpriv are stubs: the namespace separates the network, not D-Bus, and
 # it has only one user. DNS routing in systemd-resolved is therefore not tested here.
 
@@ -78,26 +78,29 @@ CORP=10.2.0.10
 NEW_CORP=10.2.0.11
 SUBNET_HOST=10.1.2.3
 UNLISTED=10.3.0.1
+CABLE_ROUTER=198.18.0.1
 
 RUN=0123456789abcdef0123456789abcdef
 LIST='split = true
 route = corp.example.com
 route = 10.1.0.0/16'
+GATEWAY_ROUTE="$GATEWAY via $ROUTER dev phys0"
 LIST_ROUTES="$VPN_DNS dev ppp0 scope link
 10.1.0.0/16 dev ppp0 scope link
-$CORP dev ppp0 scope link"
+$CORP dev ppp0 scope link
+$GATEWAY_ROUTE"
 LIST_DNS="no ~corp.example.com"
 FULL='split = false
 route = corp.example.com
 route = 10.1.0.0/16'
 FULL_ROUTES="0.0.0.0/1 dev ppp0 scope link
 128.0.0.0/1 dev ppp0 scope link
-$GATEWAY via $ROUTER dev phys0"
+$GATEWAY_ROUTE"
 FULL_DNS="yes ~."
 
 make_programs() {
   STUBS="$TMP/stubs"
-  mkdir "$STUBS" "$TMP/dns.physical" "$TMP/dns.vpn" "$TMP/link" "$TMP/etc"
+  mkdir "$STUBS" "$TMP/dns.physical" "$TMP/dns.vpn" "$TMP/dns.cable" "$TMP/link" "$TMP/etc"
 
   # side.py <name> <interface> <address of its DNS server> <directory with the answers>
   # HTTP on every address: / gives the name of the side, /packets "<destination> <count>" of the IPv4 packets that
@@ -314,10 +317,12 @@ make_physical() {
   in_side "$PHYSICAL" sysctl -qw net.ipv4.conf.all.arp_ignore=1 net.ipv4.conf.p0.promote_secondaries=1
   in_side "$PHYSICAL" ip link set p0 up
   # Stays while set_router replaces the address: without a route back the answers would go to this side itself, and
-  # its reset would end the connection to the gateway
+  # its reset would end the connection to the gateway. The second one is for the time when p0 is down
   in_side "$PHYSICAL" ip route add 192.0.2.2 dev p0
+  in_side "$PHYSICAL" ip route add blackhole 192.0.2.2 metric 1000
   # As on a machine with ufw. ppp0 gets the strict default and the script has to change it
-  sysctl -qw net.ipv4.conf.all.rp_filter=1 net.ipv4.conf.default.rp_filter=1 net.ipv4.conf.phys0.rp_filter=2
+  sysctl -qw net.ipv4.conf.all.rp_filter=1 net.ipv4.conf.default.rp_filter=1 net.ipv4.conf.phys0.rp_filter=2 \
+    net.ipv4.conf.phys0.promote_secondaries=1
   ip addr add 192.0.2.2/24 dev phys0
   ip link set phys0 up
   ip route add default via "$ROUTER" dev phys0 proto dhcp metric 600
@@ -521,7 +526,8 @@ $NEW_CORP dev ppp0 scope link" "$LIST_DNS"
 
   apply $'split = true\nroute = 10.1.0.0/16'
   assert_set "the name is removed" "$VPN_DNS dev ppp0 scope link
-10.1.0.0/16 dev ppp0 scope link" "no "
+10.1.0.0/16 dev ppp0 scope link
+$GATEWAY_ROUTE" "no "
   assert_ways "the name is removed" "$NEW_CORP=physical" "$CORP=physical" "$SUBNET_HOST=vpn"
   assert_connected "all changes"
   take_packets
@@ -613,7 +619,7 @@ test_gateway_behind_other_router() {
 
 # The address of the machine has no network, so the router is not in one either: the kernel takes it only with onlink
 test_onlink_router() {
-  local original="$ORIGINAL" routes="$FULL_ROUTES onlink
+  local settings name original="$ORIGINAL" routes="$FULL_ROUTES onlink
 $ROUTER dev phys0 scope link"
   ip addr del 192.0.2.2/24 dev phys0
   ip addr add 192.0.2.2/32 dev phys0
@@ -648,12 +654,198 @@ $ROUTER dev phys0 scope link" "$FULL_DNS"
 
   CONNECTED="$(foreign_routes)"
   apply "$LIST"
-  assert_set "a router outside the networks, full to split" "$LIST_ROUTES" "$LIST_DNS"
+  assert_set "a router outside the networks, full to split" "$LIST_ROUTES onlink" "$LIST_DNS"
+  for settings in "$LIST" "$FULL"; do
+    name="a router outside the networks, ${settings%%$'\n'*}, a cable"
+    apply "$settings"
+    plug_cable
+    assert_connected "$name"
+    run_split refresh
+    assert_contains "$name: the route to the gateway stays" "$GATEWAY_ROUTE onlink" "$STATUS $(own_routes)"
+    ip neigh flush dev phys0
+    assert_connected "$name, refresh"
+    unplug_cable
+  done
   disconnect "a router outside the networks"
 
   ip addr del 192.0.2.2/32 dev phys0
   ip addr add 192.0.2.2/24 dev phys0
   ip route add default via "$ROUTER" dev phys0 proto dhcp metric 600
+  ORIGINAL="$original"
+}
+
+# plug_cable: a second way to the internet with a better metric, in another network. That network does not bring back
+# the answers to the address of phys0
+plug_cable() {
+  new_side
+  CABLE="$SIDE"
+  ip link add cable0 type veth peer name c0 netns "$CABLE"
+  in_side "$CABLE" ip addr add "$CABLE_ROUTER/24" dev c0
+  in_side "$CABLE" ip link set c0 up
+  ip addr add 198.18.0.2/24 dev cable0
+  ip link set cable0 up
+  ip route add default via "$CABLE_ROUTER" dev cable0 proto dhcp metric 100
+  local server="$SERVER"
+  start_side "$CABLE" cable c0
+  CABLE_SERVER="$SERVER" SERVER="$server"
+  CONNECTED="$(foreign_routes)"
+}
+
+unplug_cable() {
+  ip link del cable0
+  kill "$CABLE_SERVER" "$CABLE"
+  wait "$CABLE_SERVER" "$CABLE" 2>/dev/null
+  CONNECTED="$(foreign_routes)"
+}
+
+has_carrier() { [[ "$(ip link show phys0)" == *LOWER_UP* ]]; }
+has_no_carrier() { [[ "$(ip link show phys0)" == *NO-CARRIER* ]]; }
+
+# The connection to the gateway has the address of phys0, so it must stay there as long as phys0 has the address
+test_second_uplink() {
+  local name settings other routes other_routes dns other_dns internet unpinned
+  for settings in "$LIST" "$FULL"; do
+    name="${settings%%$'\n'*}"
+    if [[ "$settings" == "$LIST" ]]; then
+      other="$FULL" routes="$LIST_ROUTES" other_routes="$FULL_ROUTES" dns="$LIST_DNS" other_dns="$FULL_DNS"
+      internet=cable unpinned="${LIST_ROUTES%$'\n'*}"
+    else
+      other="$LIST" routes="$FULL_ROUTES" other_routes="$LIST_ROUTES" dns="$FULL_DNS" other_dns="$LIST_DNS"
+      internet=vpn unpinned="${FULL_ROUTES/$GATEWAY_ROUTE/$GATEWAY via $CABLE_ROUTER dev cable0}"
+    fi
+
+    connect "$settings"
+    plug_cable
+    assert_connected "$name, a cable"
+    assert_ways "$name, a cable" "$INTERNET=$internet" "$CORP=vpn"
+    run_split refresh
+    assert_set "$name, a cable, refresh" "$routes" "$dns"
+    assert_connected "$name, a cable, refresh"
+    apply "$other"
+    assert_set "$name, a cable, the other mode" "$other_routes" "$other_dns"
+    assert_connected "$name, a cable, the other mode"
+    apply "$settings"
+    assert_set "$name, a cable, the other mode and back" "$routes" "$dns"
+    assert_connected "$name, a cable, the other mode and back"
+    unplug_cable
+    assert_connected "$name, the cable is gone"
+    run_split refresh
+    assert_set "$name, the cable is gone, refresh" "$routes" "$dns"
+    assert_connected "$name, the cable is gone, refresh"
+
+    # The Wi-Fi breaks off while the cable is there, and comes back with the same address and another router
+    plug_cable
+    ip link set phys0 down
+    CONNECTED="$(foreign_routes)"
+    run_split refresh
+    assert_set "$name, only the cable is left" "$unpinned" "$dns"
+    assert_ways "$name, only the cable is left" "$GATEWAY=cable"
+    ip link set phys0 up
+    ip route add default via "$ROUTER" dev phys0 proto dhcp metric 600
+    set_router "$ROUTER" "$NEW_ROUTER"
+    CONNECTED="$(foreign_routes)"
+    run_split refresh
+    assert_set "$name, the Wi-Fi is back" "${routes/$ROUTER/$NEW_ROUTER}" "$dns"
+    assert_connected "$name, the Wi-Fi is back"
+    set_router "$NEW_ROUTER" "$ROUTER"
+    CONNECTED="$(foreign_routes)"
+    run_split refresh
+    assert_set "$name, the router changes" "$routes" "$dns"
+    assert_connected "$name, the router changes"
+
+    # Some network managers leave only one default route
+    ip route del default via "$ROUTER" dev phys0
+    CONNECTED="$(foreign_routes)"
+    run_split refresh
+    assert_set "$name, only the cable has a default route" "$routes" "$dns"
+    assert_connected "$name, only the cable has a default route"
+    ip route add default via "$ROUTER" dev phys0 proto dhcp metric 600
+    CONNECTED="$(foreign_routes)"
+
+    # The network of phys0 is gone, but the address and the routes are not
+    in_side "$PHYSICAL" ip link set p0 down
+    wait_for has_no_carrier
+    run_split refresh
+    assert_ways "$name, phys0 without a carrier" "$GATEWAY=cable"
+    in_side "$PHYSICAL" ip link set p0 up
+    in_side "$PHYSICAL" ip route add 192.0.2.2 dev p0
+    wait_for has_carrier
+    run_split refresh
+    assert_set "$name, the carrier is back" "$routes" "$dns"
+    assert_connected "$name, the carrier is back"
+
+    # phys0 gets another address: the connection is dead, the gateway is not
+    ip addr add 192.0.2.3/24 dev phys0
+    ip addr del 192.0.2.2/24 dev phys0
+    assert_contains "$name, another address: the kernel keeps the route" "$GATEWAY_ROUTE" "$(own_routes)"
+    CONNECTED="$(foreign_routes)"
+    run_split refresh
+    assert_set "$name, another address" "$unpinned" "$dns"
+    assert_ways "$name, another address" "$GATEWAY=cable"
+    drop_tunnel
+    run_split down
+    assert_eq "$name, another address: down leaves no route" "0  " "$STATUS $OUT $(own_routes)"
+
+    # The next connection uses the cable
+    connect "$settings"
+    assert_set "$name, connected through the cable" \
+      "${routes/$GATEWAY_ROUTE/$GATEWAY via $CABLE_ROUTER dev cable0}" "$dns"
+    assert_connected "$name, connected through the cable"
+    drop_tunnel
+    run_split down
+    unplug_cable
+    ip addr del 192.0.2.3/24 dev phys0
+    ip addr add 192.0.2.2/24 dev phys0
+    ip route add default via "$ROUTER" dev phys0 proto dhcp metric 600
+    assert_eq "$name, the cable: down leaves the original routes" "$ORIGINAL" "$(all_routes)"
+  done
+}
+
+# Wi-Fi and cable in one network, with one router
+test_same_network() {
+  local settings name routes
+  for settings in "$LIST" "$FULL"; do
+    name="one network, ${settings%%$'\n'*}"
+    routes="$LIST_ROUTES"
+    [[ "$settings" == "$LIST" ]] || routes="$FULL_ROUTES"
+    connect "$settings"
+    ip link add cable0 type veth peer name p1 netns "$PHYSICAL"
+    in_side "$PHYSICAL" ip addr add "$ROUTER/32" dev p1
+    in_side "$PHYSICAL" ip link set p1 up
+    in_side "$PHYSICAL" ip route add 192.0.2.3 dev p1
+    ip addr add 192.0.2.3/24 dev cable0
+    ip link set cable0 up
+    ip route add default via "$ROUTER" dev cable0 proto dhcp metric 100
+    CONNECTED="$(foreign_routes)"
+    run_split refresh
+    assert_set "$name" "$routes" "$([[ "$settings" == "$LIST" ]] && echo "$LIST_DNS" || echo "$FULL_DNS")"
+    assert_connected "$name"
+    ip route del "$GATEWAY"
+    run_split refresh
+    assert_contains "$name: the lost route is back" "$GATEWAY_ROUTE" "$STATUS $(own_routes)"
+    assert_connected "$name: the lost route is back"
+    ip link del cable0
+    assert_connected "$name: the cable is gone"
+    disconnect "$name"
+  done
+}
+
+# Somebody else has a route to the gateway
+test_foreign_gateway_route() {
+  local settings name routes original="$ORIGINAL"
+  ip route add "$GATEWAY" via "$NEIGHBOUR" dev phys0 proto static
+  ORIGINAL="$(all_routes)"
+  for settings in "$LIST" "$FULL"; do
+    name="a foreign route to the gateway, ${settings%%$'\n'*}"
+    routes="$LIST_ROUTES"
+    [[ "$settings" == "$LIST" ]] || routes="$FULL_ROUTES"
+    connect "$settings"
+    run_split refresh
+    assert_set "$name" "${routes%$'\n'*}" "$([[ "$settings" == "$LIST" ]] && echo "$LIST_DNS" || echo "$FULL_DNS")"
+    assert_connected "$name"
+    disconnect "$name"
+  done
+  ip route del "$GATEWAY"
   ORIGINAL="$original"
 }
 
@@ -764,10 +956,12 @@ test_rollback() {
     assert_rolled_back "full to split, $at" "$reason"
     assert_ways "full to split, $at" "$INTERNET=vpn"
     unset AT_DOMAIN
-    # The last check fails, when the routes of the full tunnel are gone already
     apply "$LIST"$'\nroute = 203.0.113.0/24'
     assert_rolled_back "full to split: the list covers the gateway" "$GATEWAY would be reached through ppp0"
-    assert_ways "full to split: the list covers the gateway" "$INTERNET=vpn"
+    # The last check fails, when the routes of the full tunnel are gone already
+    apply "$LIST"$'\nroute = 192.0.2.0/25'
+    assert_rolled_back "full to split: the list covers the router" "$ROUTER would be reached through ppp0"
+    assert_ways "full to split: the list covers the router" "$INTERNET=vpn"
 
     apply "$LIST"
     assert_set "full to split after $at" "$LIST_ROUTES" "$LIST_DNS"
@@ -994,6 +1188,9 @@ test_transitions
 test_full_repair
 test_gateway_behind_other_router
 test_onlink_router
+test_second_uplink
+test_same_network
+test_foreign_gateway_route
 test_exception
 test_cleanup
 test_rollback

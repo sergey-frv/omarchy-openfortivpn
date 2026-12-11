@@ -19,6 +19,9 @@
 #                  names of the list and their subdomains
 # split = false    everything goes through ppp0, except the connection to the VPN gateway
 #
+# In both, the VPN gateway has a route of its own through the interface that carries the connection to it. A cable that
+# is plugged in while the VPN runs over Wi-Fi takes the default route over, and the connection must not follow it.
+#
 # A change is applied as a whole or not at all: whatever ends the script before the new state is written, a failed
 # command or SIGTERM included, undoes the steps taken so far. Only a SIGKILL leaves them behind.
 #
@@ -30,8 +33,8 @@
 #
 # State of the profile, in /run/openfortivpn-split/<profile>/:
 #   mode       legacy|managed <InvocationID of openfortivpn@<profile>.service>: another ID means that the run is over
-#   gateway    the IPv4 address of the VPN gateway, written when the tunnel comes up. From then on the routes belong
-#              to this profile
+#   gateway    the IPv4 address of the VPN gateway and the local address of the connection to it, written when the
+#              tunnel comes up. From then on the routes belong to this profile
 #   applied    what is applied now, readable for everyone:
 #                split true|false
 #                route <value>              the route lines of the profile, as they are in the profile file
@@ -75,6 +78,7 @@ NAMES=()                # the names in LIST, each once
 declare -A ADDRESSES=() # name -> its addresses, separated by spaces, the latest ones last
 declare -A OLD=()       # name -> how many of them, the first ones, are not in the latest answer of DNS
 GATEWAY=""              # address of the VPN gateway
+LOCAL=""                # local address of the connection to it
 
 # The routing table, see read_routes
 declare -A TABLE=()  # prefix -> its lines in the output of ip
@@ -183,12 +187,14 @@ read_profile() {
   ((status == 0)) || fail "$path:$PROFILES_ERROR"
 }
 
-# read_state <profile>: sets STATE_DIR, GATEWAY and, as they were applied last, SPLIT, LIST and ADDRESSES. Fails when
-# the state is not that of a connected tunnel
+# read_state <profile>: sets STATE_DIR, GATEWAY, LOCAL and, as they were applied last, SPLIT, LIST and ADDRESSES. Fails
+# when the state is not that of a connected tunnel
 read_state() {
   local kind value address
   STATE_DIR="$RUN_DIR/$1"
-  if [[ -e "$STATE_DIR/gateway" ]] && is_running "$1" active; then GATEWAY="$(<"$STATE_DIR/gateway")"; fi
+  if [[ -e "$STATE_DIR/gateway" ]] && is_running "$1" active; then
+    read -r GATEWAY LOCAL <"$STATE_DIR/gateway" || true
+  fi
   is_address "$GATEWAY" || fail "the profile '$1' is not connected in the managed mode"
 
   SPLIT="" LIST=() ADDRESSES=()
@@ -202,25 +208,27 @@ read_state() {
   done <"$STATE_DIR/applied"
 }
 
-# find_gateway <profile>: sets GATEWAY to the address openfortivpn of the profile is connected to. The name of the
-# gateway may have several addresses, so DNS cannot tell. The process is a child of the unit's main process, the
-# wrapper: any user can start a program that is called openfortivpn
+# find_gateway <profile>: sets GATEWAY to the address openfortivpn of the profile is connected to, and LOCAL to the
+# address of this computer in that connection. The name of the gateway may have several addresses, so DNS cannot tell.
+# The process is a child of the unit's main process, the wrapper: any user can start a program that is called
+# openfortivpn
 find_gateway() {
-  local main_pid pid="" sockets state peer users address
+  local main_pid pid="" sockets state own peer users address
   main_pid="$(systemctl show -P MainPID "openfortivpn@$1.service" 9>&-)" || main_pid=0
   ((main_pid == 0)) || pid="$(pgrep -P "$main_pid" -x openfortivpn 9>&-)" || pid=""
   [[ -n "$pid" ]] || fail "openfortivpn@$1.service is not running"
   sockets="$(ss -Htnp 9>&-)" || fail "cannot list the TCP connections"
 
-  GATEWAY=""
-  while read -r state _ _ _ peer users; do
+  GATEWAY="" LOCAL=""
+  while read -r state _ _ own peer users; do
     [[ "$state" == ESTAB && "$users" == *"\"openfortivpn\",pid=$pid,"* ]] || continue
     # Not the loopback connection of the SAML login on 127.0.0.1:8020
     address="${peer%:*}"
     is_address "$address" || continue
     [[ -z "$GATEWAY" || "$GATEWAY" == "$address" ]] ||
       fail "openfortivpn of the profile '$1' is connected to several addresses"
-    GATEWAY="$address"
+    # "192.0.2.2%wlan0:40000" when the socket is bound to an interface
+    GATEWAY="$address" LOCAL="${own%:*}" LOCAL="${LOCAL%\%*}"
   done <<<"$sockets"
   [[ -n "$GATEWAY" ]] || fail "openfortivpn of the profile '$1' has no connection to a VPN gateway"
 }
@@ -513,30 +521,53 @@ need_route() {
 }
 
 # find_gateway_hop: sets HOP to the next hop of the packets to the VPN gateway outside the tunnel: that of the longest
-# prefix, without the own route. Of the routes of one prefix the kernel lists the one in use first
+# prefix, without the own route. Of the routes of one prefix the kernel lists the one in use first.
+# The routes of the interface with the local address of the connection win over all others: another network would not
+# bring the answers back. When only the own route is left there, it stays. Returns 1 when the interface has no route at
+# all: the connection is interrupted or dead
 find_gateway_hop() {
-  local routes line prefix hop="" length longest=-1
+  local routes line prefix hop="" length longest=-1 devices=" " device
+  if [[ -n "$LOCAL" ]]; then
+    routes="$(ip -4 -o addr show to "$LOCAL" 2>&1 9>&-)" || fail "cannot find the interface of $LOCAL: $routes"
+    # "3: wlan0    inet 192.0.2.2/24 …"
+    while read -r _ device _; do devices+="$device "; done <<<"$routes"
+    # Two networks may have given the same address: the connection stays where it is
+    device="${OWN[$GATEWAY]:-}" device="${device##* }"
+    [[ -z "$device" || "$devices" != *" $device "* ]] || devices=" $device "
+  fi
   routes="$(ip -4 route show match "$GATEWAY" 9>&-)" || fail "cannot read the routes to $GATEWAY"
   while read -r line; do
     prefix="${line%% *}" length=32
     [[ "$prefix" != */* ]] || length="${prefix#*/}"
     [[ "$prefix" != default ]] || length=0
+    # The order: the routes of the interface from 100 on, the own route there with 40, all others from 0 to 32
+    [[ " $line " != *" proto $PROTO "* ]] || length=-60
     set_hop "$line"
+    [[ "$devices" != *" ${HOP##* } "* || " $line " == *" linkdown "* ]] || length=$((length + 100))
     # Not the lines "nexthop via …" of a route with several next hops
     if [[ ("$prefix" == default || "$prefix" == [0-9]*) && "$length" -gt "$longest" && -n "$HOP" &&
-      "$HOP" != *"$TUNNEL_HOP" && " $line " != *" proto $PROTO "* ]]; then
+      "$HOP" != *"$TUNNEL_HOP" ]]; then
       hop="$HOP" longest="$length"
     fi
   done <<<"$routes"
   HOP="$hop"
+  ((longest > 32))
+}
+
+# fail_covered <address>
+fail_covered() {
+  fail "$1 would be reached through $TUNNEL: no route of the list may cover the VPN gateway or the gateway of the local\
+ network"
 }
 
 # warn_bypass <subnet of the list>: names the routes of other programs inside the subnet, which win as the longer
-# prefixes. No error: a Docker network in a large subnet must not keep the VPN from connecting
+# prefixes. No error: a Docker network in a large subnet must not keep the VPN from connecting. Fails when the own route
+# to the VPN gateway is inside: it may disappear together with its interface, and check_gateway does not see behind it
 warn_bypass() {
   local routes line bypass=""
   routes="$(ip -4 route show root "$1" 9>&-)" || fail "cannot read the routes inside $1"
   while read -r line; do
+    [[ "$line " != "$GATEWAY "*" proto $PROTO "* ]] || fail_covered "$GATEWAY"
     set_hop "$line"
     [[ -z "$line" || "$line" == "$1 "* || "$line" == "nexthop "* || "$HOP" == *"$TUNNEL_HOP" ||
       " $line " == *" proto $PROTO "* ]] || bypass+=", ${line%% proto *}"
@@ -549,8 +580,7 @@ check_gateway() {
   local route
   route="$(ip -4 route get "$1" 2>&1 9>&-)" || fail "cannot find the route to $1: $route"
   set_hop "${route%%$'\n'*}"
-  [[ "$HOP" != *"$TUNNEL_HOP" ]] || fail "$1 would be reached through $TUNNEL: no route of the list may cover the VPN\
- gateway or the gateway of the local network"
+  [[ "$HOP" != *"$TUNNEL_HOP" ]] || fail_covered "$1"
 }
 
 # route_split: the routes of split = true. The DNS servers come first: a query to them must not leave through the
@@ -569,6 +599,8 @@ route_split() {
   # At once: until then the lookups of all other names may go to the VPN, and asking for the list takes seconds.
   # Not so after a full tunnel: its ~. stays as long as the halves do, so lookups and traffic leave the VPN together
   set_link default-route no
+  # Without the interface of the connection no route: the gateway is reached like any other address then
+  if find_gateway_hop; then want_route "$GATEWAY" "$HOP" || true; fi
   for value in "${DNS_SERVERS[@]}"; do need_route "$value" "$TUNNEL_HOP"; done
   resolve_names
 
@@ -576,6 +608,7 @@ route_split() {
   for value in "${LIST[@]}"; do
     check_route "$value"
     value="${value%/32}"
+    [[ "$value" != "$GATEWAY" ]] || fail_covered "$GATEWAY"
     [[ "$ROUTE_KIND" != name && -z "${WANTED[$value]:-}" ]] || continue
     need_route "$value" "$TUNNEL_HOP"
     [[ "$value" != */* ]] || warn_bypass "$value"
@@ -601,9 +634,11 @@ route_split() {
 # the packets of the tunnel into the tunnel
 route_full() {
   local half
-  find_gateway_hop
+  # Also without the interface of the connection: the halves must not cover the gateway
+  find_gateway_hop || true
   [[ -n "$HOP" ]] || fail "no route to the VPN gateway outside $TUNNEL"
-  need_route "$GATEWAY" "$HOP"
+  # Another program may have a route to it, also through another interface: check_gateway decides
+  want_route "$GATEWAY" "$HOP" || true
   check_gateway "$GATEWAY"
   # With onlink the default router may have no route but the default one, and the halves would send the packets to it
   # into the tunnel
@@ -767,7 +802,7 @@ cmd_up() {
   # is direct: `fortivpn check`
   run "sysctl -qw net.ipv4.conf.$TUNNEL.rp_filter=2"
   find_gateway "$1"
-  printf '%s\n' "$GATEWAY" >"$STATE_DIR/gateway"
+  printf '%s\n' "$GATEWAY $LOCAL" >"$STATE_DIR/gateway"
   # After gateway: `fortivpn` takes that file for the sign that a change of the list from now on has to be applied
   use_profile "$1"
   apply_list

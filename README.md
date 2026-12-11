@@ -351,8 +351,10 @@ check.
 - **Open connections.** When a change moves an address into or out of the VPN, connections already open to it break.
   Open them again.
 - **Without the VPN.** When the tunnel is down, listed destinations are not blocked: traffic to them goes out directly.
-- **Another network.** When you move to a network that gives your computer another address, reconnect the VPN. This
-  holds without the split tunnel as well.
+- **Another network.** The connection to the VPN gateway stays on the network where it was made. A cable you plug in
+  while the VPN runs over Wi-Fi does not break it, but the VPN does not move to the cable either: without that Wi-Fi,
+  reconnect the VPN. If the same network comes back soon and gives your computer the same address, the VPN recovers by
+  itself, usually within a minute. With another address, reconnect the VPN, with or without the split tunnel.
 - **Routes from the gateway.** Once a profile has a `split` line, also `split = false`, the routes the VPN gateway sends
   are ignored. To go back to them, delete the `split` line and reconnect.
 
