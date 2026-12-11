@@ -11,10 +11,10 @@ var MODES = ["full", "split"]
 var MAX_RAW = 65536
 var MAX_ROUTES = 1024  // PROFILE_ROUTES_MAX of openfortivpn-profiles.sh
 // A split tunnel list as JSON: the profile file, 64 KiB at most, and for each
-// route 256 addresses (MAX_ADDRESSES of openfortivpn-split) of up to 18
+// route 64 addresses (MAX_ADDRESSES of openfortivpn-split) of up to 18
 // characters and 64 characters of keys. Names may share their addresses, so
 // the limit for the routes in the kernel does not bound it.
-var MAX_ROUTES_RAW = 65536 + MAX_ROUTES * (256 * 18 + 64)
+var MAX_ROUTES_RAW = 65536 + MAX_ROUTES * (64 * 18 + 64)
 var MAX_PROFILE = 64
 var MAX_PROFILES = 100
 var MAX_MESSAGE = 300

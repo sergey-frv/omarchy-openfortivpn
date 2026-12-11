@@ -652,59 +652,6 @@ test_edit_limits() {
   assert_eq "the next one is not added: the file is kept" "$text"$'\nroute = 10.0.0.0/8x' "$TEXT"
 }
 
-# The editor saves after the last look at the file, right before the file is replaced
-test_edit_race() {
-  local how name
-  # In FILE the text of the editor, written into the file or moved over it
-  for how in 'cat "$FILE.new" >"$FILE"; rm "$FILE.new"' 'command mv "$FILE.new" "$FILE"'; do
-    name="an editor saves at the last moment, ${how%% *}"
-    run_edit "$EDITED" '
-      FILE="$1" SAVED=""
-      mv() { [[ -n "$SAVED" ]] || { echo "lab | b |" >"$FILE.new"; '"$how"'; SAVED=1; }; command mv "$@"; }
-      edit profiles_set_split "$1" work false'
-    assert_eq "$name: an error, its text is kept" \
-      "1 error $EDIT_FILE was changed by another program and is left as it is lab | b |"$'\nx' "$STATUS $OUT $TEXT"
-    assert_eq "$name: no temporary file is left" profiles.conf "$(ls -A "$EDIT_DIR")"
-    run_edit "$EDITED" '
-      profiles_set_split "$1" work false
-      FILE="$1" SAVED=""
-      mv() { [[ -n "$SAVED" ]] || { echo "lab | b |" >"$FILE.new"; '"$how"'; SAVED=1; }; command mv "$@"; }
-      edit profiles_restore "$1"'
-    assert_eq "$name of an undo: an error, its text is kept" \
-      "1 error $EDIT_FILE was changed by another program and is left as it is lab | b |"$'\nx' "$STATUS $OUT $TEXT"
-  done
-
-  run_edit "$EDITED" '
-    FILE="$1" CALLS=0
-    mv() {
-      CALLS=$((CALLS + 1))
-      ((CALLS < 2)) || { echo "mv: Input/output error" >&2; return 1; }
-      echo "lab | b |" >"$FILE"
-      command mv "$@"
-    }
-    edit profiles_set_split "$1" work false'
-  assert_eq "the text of the editor cannot be put back: the error names the file that holds it" \
-    "1 lab | b |" "$STATUS $(cat "$(sed -n "s/^error cannot write .*: the text another program saved meanwhile is in //p" <<<"$OUT")")"
-
-  # And once more while its first text is being put back
-  run_edit "$EDITED" '
-    FILE="$1" CALLS=0
-    mv() { CALLS=$((CALLS + 1)); echo "lab | save $CALLS |" >"$FILE"; command mv "$@"; }
-    edit profiles_set_split "$1" work false'
-  assert_eq "an editor saves twice at the last moment: the file has the first text" \
-    $'1 lab | save 1 |\nx' "$STATUS $TEXT"
-  assert_eq "an editor saves twice at the last moment: the error names the file with the second text" "lab | save 2 |" \
-    "$(cat "$(sed -n "s/^error cannot write .*: the text another program saved meanwhile is in //p" <<<"$OUT")")"
-
-  # A file system or an mv that cannot exchange two files
-  run_edit "$EDITED" '
-    mv() { [[ "$1" != --exchange ]] || { echo "mv: cannot exchange: Invalid argument" >&2; return 1; }; command mv "$@"; }
-    edit profiles_set_split "$1" work false'
-  assert_eq "files cannot be exchanged: the file is replaced" "0 changed=1 ${EDITED/split=true/split=false}x" \
-    "$STATUS $OUT $TEXT"
-  assert_eq "files cannot be exchanged: no temporary file is left" profiles.conf "$(ls -A "$EDIT_DIR")"
-}
-
 test_edit_restore() {
   local change
   for change in 'profiles_add_route "$1" work 192.0.2.10' 'profiles_remove_route "$1" work 10.0.0.0/16' \
@@ -857,11 +804,6 @@ show)
       fi
       printf '%s\n' "$line"
     done
-    exit
-  fi
-  if [[ "$*" == "table local type local" ]]; then
-    printf 'local %s dev ppp0 proto kernel scope host src 10.0.0.1 \n' 10.0.0.1
-    printf 'local %s dev wlan0 proto kernel scope host src 192.0.2.2 \n' 10.9.0.10 192.0.2.2
     exit
   fi
   [[ "$*" == "" || "$*" == "proto 213" ]] || die "Invalid argument"
@@ -1285,20 +1227,20 @@ $SPLIT_ROUTES" "no ~corp.example.com"
   assert_eq "a known address became the physical gateway: not used" "0 address corp.example.com 10.2.0.10" \
     "$STATUS $(grep ^address <<<"$APPLIED")"
 
-  # 256 addresses for a name: the oldest go first
+  # 64 addresses for a name: the oldest go first
   new_split_case $'split = true\nroute = corp.example.com'
-  { echo "split true"; printf 'address corp.example.com 10.3.0.%d\n' {0..255}; } >"$CASE/run/work/applied"
+  { echo "split true"; printf 'address corp.example.com 10.3.0.%d\n' {0..63}; } >"$CASE/run/work/applied"
   set_answer 10.0.0.53 corp.example.com 10.2.0.10 10.3.0.1
   run_apply
-  assert_eq "257 addresses: the oldest is dropped" "0 256 0 1 1" "$STATUS $(grep -c ^address <<<"$APPLIED") $(
+  assert_eq "65 addresses: the oldest is dropped" "0 64 0 1 1" "$STATUS $(grep -c ^address <<<"$APPLIED") $(
     grep -c ' 10\.3\.0\.0$' <<<"$APPLIED") $(grep -c ' 10\.3\.0\.1$' <<<"$APPLIED") $(
     grep -c ' 10\.2\.0\.10$' <<<"$APPLIED")"
 
   new_split_case $'split = true\nroute = corp.example.com'
   # shellcheck disable=SC2046 # one word per address
-  set_answer 10.0.0.53 corp.example.com $(printf '10.3.%d.1 ' {0..255}) 10.4.0.1
+  set_answer 10.0.0.53 corp.example.com $(printf '10.3.%d.1 ' {0..63}) 10.4.0.1
   run_apply
-  assert_eq "257 addresses in one answer: 256 are used" "0 256" "$STATUS $(grep -c ^address <<<"$APPLIED")"
+  assert_eq "65 addresses in one answer: 64 are used" "0 64" "$STATUS $(grep -c ^address <<<"$APPLIED")"
 }
 
 # The servers of the DNS queries, in their order
@@ -1592,14 +1534,6 @@ test_second_uplink() {
     run_split -- "$SPLIT" refresh work
     assert_eq "$name: the address is gone" "0  $(sort <<<"$left")" "$STATUS $OUT $(grep 213 <<<"$TABLE")"
 
-    # A state without the local address
-    new_split_case "$settings"
-    echo "$GATEWAY" >"$CASE/run/work/gateway"
-    run_apply
-    assert_eq "$name, the local address is not known" "0  $(sort <<<"$left")" "$STATUS $OUT $(grep 213 <<<"$TABLE")"
-    run_split -- "$SPLIT" down work
-    assert_eq "$name, the local address is not known: down" "0  " "$STATUS $OUT $(grep 213 <<<"$TABLE")"
-
     # Another program has a route to the gateway, through another interface
     foreign="$GATEWAY via 10.77.0.1 dev eth7 proto static"
     new_split_case "$settings"
@@ -1646,17 +1580,6 @@ $SPLIT_ROUTES" "no " "$bypass 10.3.5.0/24 via 192.0.2.9 dev wlan0"
   run_apply
   run_apply
   assert_eq "own routes inside a subnet of the list: no warning" "0 " "$STATUS $OUT"
-}
-
-# The kernel delivers packets to an address of the computer itself before it looks at any route of the list
-test_own_address() {
-  new_split_case $'split = true\nroute = 10.9.0.10\nroute = 10.9.0.1\nroute = 10.0.0.1/32\nroute = corp.example.com'
-  set_answer 10.0.0.53 corp.example.com 192.0.2.2
-  run_apply
-  assert_applied "an address of the computer in the list" "$(
-    printf '%s dev ppp0 proto 213 scope link\n' 10.9.0.10 10.9.0.1 10.0.0.1 192.0.2.2)
-$SPLIT_ROUTES" "no ~corp.example.com" "WARN:   10.9.0.10 is an address of this computer and does not go through the VPN
-WARN:   10.0.0.1 is an address of this computer and does not go through the VPN"
 }
 
 test_gateway_in_tunnel() {
@@ -1856,44 +1779,16 @@ test_too_many_routes() {
   run_split -- bash -c 'source "$1"; MAX_ROUTES=4; main apply work' split-test "$SPLIT"
   assert_unchanged "more routes than allowed" "ERROR:  the list needs more than 4 routes"
 
-  # Addresses that left DNS make room for the list and for what DNS says now, the oldest first
-  local few='source "$1"; MAX_ROUTES=9; main "$2" work'
-  new_split_case $'split = true\nroute = corp.example.com\nroute = git.example.com'
-  printf '%s\n' "split true" "route corp.example.com" "route git.example.com" \
-    "address corp.example.com 10.3.0."{1..5} "address git.example.com 10.4.0.1" >"$CASE/run/work/applied"
-  set_answer 10.0.0.53 corp.example.com 10.3.0.2 10.3.0.6
-  set_answer 10.0.0.53 git.example.com 10.4.0.2
-  run_split -- bash -c "$few" split-test "$SPLIT" refresh
-  assert_applied "old addresses make room" "$(printf '%s dev ppp0 proto 213 scope link\n' 10.3.0.{2,3,4,5,6} 10.4.0.2)
-$SPLIT_ROUTES" "no ~corp.example.com ~git.example.com"
-  assert_eq "old addresses make room: the state" "10.3.0.3 10.3.0.4 10.3.0.5 10.3.0.2 10.3.0.6 10.4.0.2" \
-    "$(awk '$1 == "address" {print $3}' <<<"$APPLIED" | paste -sd' ')"
-  set_list $'split = true\nroute = corp.example.com\nroute = git.example.com'"$(printf '\nroute = 10.1%d.0.0/16' {1..3})"
-  run_split -- bash -c "$few" split-test "$SPLIT" apply
-  assert_eq "old addresses make room for new subnets" "0  10.3.0.2 10.3.0.6 10.4.0.2" \
-    "$STATUS $OUT $(awk '$1 == "address" {print $3}' <<<"$APPLIED" | paste -sd' ')"
-  remember
-  set_answer 10.0.0.53 git.example.com 10.4.0.3 10.4.0.4
-  run_split -- bash -c "$few" split-test "$SPLIT" refresh
-  assert_unchanged "the list and the current addresses are too many" "ERROR:  the list needs more than 9 routes"
-
   # Names that share their addresses, also with the list, share the routes too
   new_split_case $'split = true\nroute = corp.example.com\nroute = git.example.com\nroute = 10.3.0.1'
   printf '%s\n' "split true" "address corp.example.com 10.3.0."{9,1,2,3,4} "address git.example.com 10.3.0."{8,1,2,3,4} \
     >"$CASE/run/work/applied"
   set_answer 10.0.0.53 corp.example.com 10.3.0.{1,2,3,4}
   set_answer 10.0.0.53 git.example.com 10.3.0.{1,2,3,4}
-  run_split -- bash -c "$few" split-test "$SPLIT" apply
+  run_split -- bash -c 'source "$1"; MAX_ROUTES=9; main apply work' split-test "$SPLIT"
   assert_eq "9 routes for shared addresses: the old ones stay" "0  corp 10.3.0.9 git 10.3.0.8 9" \
     "$STATUS $OUT $(sed -nE 's/^address (corp|git)\S* (10\.3\.0\.[89])$/\1 \2/p' <<<"$APPLIED" | paste -sd' ') $(
       grep -c 'proto 213' <<<"$TABLE")"
-  # An old address that another name still uses makes no room
-  set_answer 10.0.0.53 corp.example.com 10.3.0.{1,2,3,4,5}
-  set_answer 10.0.0.53 git.example.com 10.3.0.{1,2,3,4,9}
-  run_split -- bash -c "$few" split-test "$SPLIT" refresh
-  assert_eq "one route too many: the oldest address that no name shares makes room" \
-    "0  10.3.0.1 10.3.0.2 10.3.0.3 10.3.0.4 10.3.0.5 10.3.0.9" \
-    "$STATUS $OUT $(awk '$1 ~ /^10\.3\./ {print $1}' <<<"$TABLE" | paste -sd' ')"
 }
 
 # The profile file is read as the user, and its content is hostile
@@ -2512,7 +2407,6 @@ test_edit_symlink
 test_edit_errors
 test_edit_failures
 test_edit_limits
-test_edit_race
 test_edit_restore
 make_stubs
 test_stubs
@@ -2527,7 +2421,6 @@ test_foreign_routes
 test_gateway_hop
 test_second_uplink
 test_exceptions
-test_own_address
 test_gateway_in_tunnel
 test_rollback
 test_rollback_details

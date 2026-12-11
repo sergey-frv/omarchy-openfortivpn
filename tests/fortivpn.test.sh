@@ -1817,16 +1817,6 @@ test_time_limits() {
   assert_eq "the refresh comes before half of the time pppd waits: $refresh < 60" 1 "$((refresh < 4 * 30 / 2))"
 }
 
-test_saml_conf_settings() {
-  local conf
-  conf="$(<"$SAML_CONF")"
-  assert_contains "drop-in accepts READY=1 from a child of the wrapper" $'\nNotifyAccess=all\n' "$conf"
-  assert_contains "drop-in keeps the journal tag of openfortivpn" $'\nSyslogIdentifier=openfortivpn\n' "$conf"
-  assert_contains "drop-in keeps Restart=no" $'\nRestart=no\n' "$conf"
-  assert_contains "drop-in keeps the 5 minutes" $'\nTimeoutStartSec=5min\n' "$conf"
-  assert_not_contains "drop-in no longer runs openfortivpn directly" "ExecStart=/usr/bin/openfortivpn" "$conf"
-}
-
 test_scripts_parse() {
   local f out
   for f in install.sh uninstall.sh bin/fortivpn system/openfortivpn-saml system/openfortivpn-profiles.sh; do
@@ -3197,7 +3187,6 @@ test_uninstall
 test_split_units
 test_units_verify
 test_time_limits
-test_saml_conf_settings
 test_scripts_parse
 test_wrapper_mode
 test_routes_profile

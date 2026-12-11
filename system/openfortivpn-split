@@ -64,7 +64,7 @@ LOCK_TIMEOUT=15   # seconds
 SOURCE_TIMEOUT=5  # seconds
 DNS_TIMEOUT=10    # seconds for all names together
 DNS_PARALLEL=32   # names asked at once
-MAX_ADDRESSES=256 # per name
+MAX_ADDRESSES=64  # per name
 MAX_ROUTES=2048   # twice PROFILE_ROUTES_MAX: room for the DNS servers and for names with several addresses
 
 # The state file mode, see read_mode
@@ -76,7 +76,6 @@ SPLIT=""                # true or false
 LIST=()                 # the route lines
 NAMES=()                # the names in LIST, each once
 declare -A ADDRESSES=() # name -> its addresses, separated by spaces, the latest ones last
-declare -A OLD=()       # name -> how many of them, the first ones, are not in the latest answer of DNS
 GATEWAY=""              # address of the VPN gateway
 LOCAL=""                # local address of the connection to it
 
@@ -455,32 +454,8 @@ update_addresses() {
   done
   merged+=("${fresh[@]}")
   ((${#merged[@]} <= MAX_ADDRESSES)) || merged=("${merged[@]: -MAX_ADDRESSES}")
-  OLD[$name]=$((${#merged[@]} - ${#fresh[@]}))
   ((${#merged[@]})) || warn "$name has no address: only DNS lookups for it and its subdomains use the VPN"
   ADDRESSES[$name]="${merged[*]}"
-}
-
-# drop_old_addresses: keeps the list within MAX_ROUTES. Drops the oldest address of each name in turn, but none of the
-# latest answer. WANTED holds the routes of everything else. Names with the same address share its route
-drop_old_addresses() {
-  local name address dropped=1
-  local -a known
-  local -A users=() # address or prefix -> how many need its route
-  for address in "${!WANTED[@]}"; do users[$address]=1; done
-  for name in "${NAMES[@]}"; do
-    for address in ${ADDRESSES[$name]}; do users[$address]=$((${users[$address]:-0} + 1)); done
-  done
-  while ((${#users[@]} > MAX_ROUTES)) && [[ -n "$dropped" ]]; do
-    dropped=""
-    for name in "${NAMES[@]}"; do
-      ((${#users[@]} > MAX_ROUTES && ${OLD[$name]} > 0)) || continue
-      read -ra known <<<"${ADDRESSES[$name]}"
-      address="${known[0]}"
-      ADDRESSES[$name]="${known[*]:1}"
-      OLD[$name]=$((${OLD[$name]} - 1)) users[$address]=$((${users[$address]} - 1)) dropped=1
-      ((${users[$address]})) || unset "users[$address]"
-    done
-  done
 }
 
 # is_usable <address>: whether an address from DNS may go through the tunnel
@@ -527,14 +502,12 @@ need_route() {
 # all: the connection is interrupted or dead
 find_gateway_hop() {
   local routes line prefix hop="" length longest=-1 devices=" " device
-  if [[ -n "$LOCAL" ]]; then
-    routes="$(ip -4 -o addr show to "$LOCAL" 2>&1 9>&-)" || fail "cannot find the interface of $LOCAL: $routes"
-    # "3: wlan0    inet 192.0.2.2/24 …"
-    while read -r _ device _; do devices+="$device "; done <<<"$routes"
-    # Two networks may have given the same address: the connection stays where it is
-    device="${OWN[$GATEWAY]:-}" device="${device##* }"
-    [[ -z "$device" || "$devices" != *" $device "* ]] || devices=" $device "
-  fi
+  routes="$(ip -4 -o addr show to "$LOCAL" 2>&1 9>&-)" || fail "cannot find the interface of $LOCAL: $routes"
+  # "3: wlan0    inet 192.0.2.2/24 …"
+  while read -r _ device _; do devices+="$device "; done <<<"$routes"
+  # Two networks may have given the same address: the connection stays where it is
+  device="${OWN[$GATEWAY]:-}" device="${device##* }"
+  [[ -z "$device" || "$devices" != *" $device "* ]] || devices=" $device "
   routes="$(ip -4 route show match "$GATEWAY" 9>&-)" || fail "cannot read the routes to $GATEWAY"
   while read -r line; do
     prefix="${line%% *}" length=32
@@ -586,7 +559,7 @@ check_gateway() {
 # route_split: the routes of split = true. The DNS servers come first: a query to them must not leave through the
 # physical interface
 route_split() {
-  local value name address own
+  local value name address
   local -a used
   DNS_SERVERS=()
   read_link dns
@@ -604,7 +577,6 @@ route_split() {
   for value in "${DNS_SERVERS[@]}"; do need_route "$value" "$TUNNEL_HOP"; done
   resolve_names
 
-  own="$(ip -4 route show table local type local 9>&-)" || fail "cannot read the addresses of this computer"
   for value in "${LIST[@]}"; do
     check_route "$value"
     value="${value%/32}"
@@ -612,11 +584,7 @@ route_split() {
     [[ "$ROUTE_KIND" != name && -z "${WANTED[$value]:-}" ]] || continue
     need_route "$value" "$TUNNEL_HOP"
     [[ "$value" != */* ]] || warn_bypass "$value"
-    # The kernel looks its own addresses up before any route
-    [[ $'\n'"$own" != *$'\n'"local $value "* ]] ||
-      warn "$value is an address of this computer and does not go through the VPN"
   done
-  drop_old_addresses
   for name in "${NAMES[@]}"; do
     used=()
     for address in ${ADDRESSES[$name]}; do
@@ -843,7 +811,7 @@ cmd_down() {
 main() {
   [[ $# == 2 && "$1" =~ ^(prepare|up|apply|refresh|down)$ ]] ||
     fail "usage: openfortivpn-split prepare|up|apply|refresh|down <profile>"
-  [[ "$2" =~ ^[${ASCII_ALNUM}_-]+$ ]] || fail "invalid profile '$2'"
+  [[ "$2" =~ ^[A-Za-z0-9_-]+$ ]] || fail "invalid profile '$2'"
   trap on_exit EXIT
   trap on_signal TERM INT HUP
   "cmd_$1" "$2"

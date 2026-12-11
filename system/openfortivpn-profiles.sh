@@ -14,8 +14,8 @@
 # line are dropped.
 #
 # The user writes the file and root reads it, so its content is hostile input: a value reaches arithmetic, an array
-# subscript or the caller only after a regex of listed ASCII characters has matched it whole, and nothing from the
-# file is ever executed. bash evaluates subscripts inside (( )): 10.0.0.0/a[$(command)] would run the command.
+# subscript or the caller only after a regex has matched it whole under LC_ALL=C, and nothing from the file is ever
+# executed. bash evaluates subscripts inside (( )): 10.0.0.0/a[$(command)] would run the command.
 #
 # The functions that read:
 #   profiles_parse             checks the whole file and lists the profiles
@@ -33,18 +33,12 @@
 #   profiles_set_split <file> <profile> true|false
 #   profiles_restore <file>    undoes the last change
 
-# ASCII letters and digits, listed one by one: in a UTF-8 locale the ranges A-Z, a-z and 0-9 of a bash regex also
-# match letters and digits such as é or ²
-ASCII_LOWER='abcdefghijklmnopqrstuvwxyz'
-ASCII_DIGITS='0123456789'
-ASCII_ALNUM="${ASCII_DIGITS}ABCDEFGHIJKLMNOPQRSTUVWXYZ${ASCII_LOWER}"
-
 # An octet without leading zeros: bash reads 010 as octal, other programs as 10
-ROUTE_OCTET_RE="(0|[123456789][$ASCII_DIGITS]{0,2})"
+ROUTE_OCTET_RE="(0|[1-9][0-9]{0,2})"
 ROUTE_IPV4_RE="^$ROUTE_OCTET_RE\\.$ROUTE_OCTET_RE\\.$ROUTE_OCTET_RE\\.$ROUTE_OCTET_RE"
-ROUTE_IPV4_RE+="(/(0|[123456789][$ASCII_DIGITS]?))?\$"
+ROUTE_IPV4_RE+="(/(0|[1-9][0-9]?))?\$"
 # Two or more labels of at most 63 characters
-ROUTE_LABEL_RE="[$ASCII_LOWER$ASCII_DIGITS]([$ASCII_LOWER$ASCII_DIGITS-]{0,61}[$ASCII_LOWER$ASCII_DIGITS])?"
+ROUTE_LABEL_RE="[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
 ROUTE_NAME_RE="^($ROUTE_LABEL_RE\\.)+$ROUTE_LABEL_RE\$"
 ROUTE_NAME_MAX=253 # the longest name DNS can carry
 
@@ -90,7 +84,7 @@ check_route() {
 
   if [[ ! "$value" =~ $ROUTE_IPV4_RE ]]; then
     # The last label holds a letter: 10.0.0.256 is not a name
-    [[ "$value" =~ $ROUTE_NAME_RE && "${value##*.}" == *["$ASCII_LOWER"]* ]] || return 1
+    [[ "$value" =~ $ROUTE_NAME_RE && "${value##*.}" == *[a-z]* ]] || return 1
     ROUTE_KIND=name
     ROUTE_ERROR=""
     return 0
@@ -186,7 +180,7 @@ profiles_parse() {
     profiles_trim "$extra"
     extra="$TRIMMED"
 
-    [[ "$name" =~ ^[${ASCII_ALNUM}_-]+$ ]] ||
+    [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] ||
       profiles_error "$lineno" "profile name '$name' must match ^[A-Za-z0-9_-]+\$" || return 1
     [[ -z "${seen[$name]:-}" ]] || profiles_error "$lineno" "profile '$name' is defined twice" || return 1
     seen[$name]=1
@@ -201,9 +195,9 @@ profiles_parse() {
     port=""
     if [[ "$host_port" == *:* ]]; then
       port="${host_port#*:}"
-      [[ "$port" =~ ^[$ASCII_DIGITS]+$ ]] || profiles_error "$lineno" "invalid port '$port'" || return 1
+      [[ "$port" =~ ^[0-9]+$ ]] || profiles_error "$lineno" "invalid port '$port'" || return 1
     fi
-    [[ "$host" =~ ^[${ASCII_ALNUM}.-]+$ ]] || profiles_error "$lineno" "invalid host '$host'" || return 1
+    [[ "$host" =~ ^[A-Za-z0-9.-]+$ ]] || profiles_error "$lineno" "invalid host '$host'" || return 1
     [[ -z "$extra" ]] || profiles_warning "$lineno" \
       "extra arguments '$extra' are ignored; the service takes only host, port and realm"
 
@@ -278,9 +272,10 @@ profile_settings() {
 # as it was before the call. They print nothing. Only the section of the profile has to be valid; what profile_settings
 # finds in it, PROFILES_WARNINGS included, describes the file before the change.
 #
-# The new text goes to a temporary file in the same directory, .<name>.XXXXXX, which then changes places with the file
-# in one step: a full disk, a failed write or a kill leaves a whole file. A text another program has saved until then
-# comes back, or the error names the temporary file that holds it. Other hard links to the file keep the old text.
+# The new text goes to a temporary file in the same directory, .<name>.XXXXXX, which then replaces the file in one
+# step: a full disk, a failed write or a kill leaves a whole file. The file is compared with the old text right before
+# that. An edit another program has saved by then is kept, one saved in the few milliseconds after it is lost. Other
+# hard links to the file keep the old text.
 #
 # The caller
 #   - holds the lock of the profile file from before the change until after profiles_restore;
@@ -331,17 +326,6 @@ profiles_write() {
     printf '%s' "$3" >"$tmp" || exit 1
     sync -- "$tmp" || exit 1
     printf '%s' "$2" | cmp -s -- - "$path" || exit 2
-    # An editor may save between cmp and mv: its text is then in the file that comes out
-    if mv --exchange -T -- "$tmp" "$path" 2>/dev/null; then
-      ! printf '%s' "$2" | cmp -s -- - "$tmp" || exit 0
-      # What comes out now must be the new text: after one more save it is that of the editor, and it is not deleted
-      mv --exchange -T -- "$tmp" "$path" 2>/dev/null && printf '%s' "$3" | cmp -s -- - "$tmp" && exit 2
-      trap - EXIT
-      echo "the text another program saved meanwhile is in $tmp"
-      exit 1
-    fi
-    # shortcut: where two files cannot be exchanged, on NFS or with coreutils before 9.5, an editor that saves between
-    # cmp and mv loses its text, a few milliseconds; remove this when no such system is left
     mv -fT -- "$tmp" "$path" || exit 1
   )" && return 0
   if (($? == 2)); then

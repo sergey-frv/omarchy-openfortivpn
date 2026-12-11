@@ -339,8 +339,6 @@ check.
   tunnel off, and connect again. If they use only a part of a listed subnet, the VPN connects, but that part stays
   outside it. `fortivpn routes add` warns about this when the profile is connected, and `fortivpn check` shows
   `Route now: direct` for such an address.
-- **Addresses of your own computer.** Traffic to them never leaves the computer, also when the list names one of them.
-  `fortivpn routes add` warns about such an address when the profile is connected.
 - **One VPN at a time.** `fortivpn up` stops any other tunnel first. If another profile is connecting or connected all
   the same, for example after `systemctl start`, a profile with a `split` line does not connect, and neither does any
   other profile next to it. `fortivpn status` or `fortivpn log <profile>` names the running one.
