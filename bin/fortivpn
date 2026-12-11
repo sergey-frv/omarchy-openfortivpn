@@ -621,7 +621,7 @@ cmd_log() {
 # `routes` and `split` exit with 0 or 1. With 1, stderr holds one line with the reason; with 0, it holds only warnings:
 # about lines of the profile file and about names the tunnel could not fully take.
 
-# Reads the parser and editor of the profile file. Only these commands need it
+# Sets PLUGIN_DIR and reads the parser and editor of the profile file. Only these commands need them
 load_profiles_lib() {
   PLUGIN_DIR="$(realpath -- "${BASH_SOURCE[0]}")"
   PLUGIN_DIR="${PLUGIN_DIR%/bin/*}"
@@ -700,8 +700,8 @@ read_tunnel() {
   case "$state" in
   active) TUNNEL_MODE="${mode:-legacy}" ;;
   activating)
-    # The mode is fixed before the login, the list is read after it. The file gateway shows that the list has been
-    # read: the unit that applies the file waits until the tunnel is up
+    # The mode is fixed before the login, the list is read after it. The file gateway is written right before that: from
+    # then on a change may come too late and has to be applied. The unit that does it waits until the tunnel is up
     if [[ "$mode" == legacy || -e "$SPLIT_RUN_DIR/$1/gateway" ]]; then TUNNEL_MODE="$mode"; fi
     ;;
   esac
@@ -1013,8 +1013,8 @@ cmd_split() {
 # when it does not; stderr then holds only warnings. Without a result it exits with 1 and one line with the reason in
 # stderr, and stdout is empty.
 
-# check_target <text>: sets HOST, its ROUTE_KIND and PORT. The text may hold a password, a path or a query: no message
-# repeats any of it and no program gets more than the host and the port
+# check_target <text>: sets HOST, HOST_KIND (name or address) and PORT. The text may hold a password, a path or a query:
+# no message repeats any of it and no program gets more than the host and the port
 check_target() {
   local LC_ALL=C text="$1" port=443
   local expected="Expected a name such as git.example.com or an IPv4 address, with :port if needed, or a URL"
@@ -1033,6 +1033,7 @@ check_target() {
     [[ "$ROUTE_ERROR" != *" reserved range "* ]] || error "The address ${ROUTE_ERROR##*: }"
     error "$expected"
   fi
+  HOST_KIND="$ROUTE_KIND"
   PORT="${URL_PORT:-$port}"
   if [[ ! "$PORT" =~ ^0*[0-9]{1,5}$ ]] || ((10#$PORT < 1 || 10#$PORT > 65535)); then
     error "The port must be from 1 to 65535"
@@ -1134,13 +1135,11 @@ try_tcp() {
 # file holds HOST itself
 read_list() {
   local value
-  # profile_settings sets it too
-  local ROUTE_KIND="$ROUTE_KIND"
   LIST_USED="" LISTED="" IN_FILE=""
   read_tunnel "$1"
   if [[ "$TUNNEL_MODE" == managed ]] && read_applied "$1" && [[ "$APPLIED_SPLIT" == true ]]; then
     LIST_USED=1
-    if [[ "$ROUTE_KIND" == name ]]; then
+    if [[ "$HOST_KIND" == name ]]; then
       LISTED=false
       for value in "${APPLIED_ROUTES[@]}"; do [[ ".$HOST" != *".$value" ]] || LISTED=true; done
     fi
@@ -1213,7 +1212,7 @@ cmd_check() {
   [[ "${OPT_PROFILE-$profile}" == "$profile" ]] || error "The connected profile is '$profile', not '$OPT_PROFILE'"
 
   read_list "$profile"
-  if [[ "$ROUTE_KIND" == address ]]; then
+  if [[ "$HOST_KIND" == address ]]; then
     SERVERS=() HOST_STATUS="" ADDRESSES=() HAS_IPV6="" DNS_WARNING=""
     usable=("$HOST")
   else

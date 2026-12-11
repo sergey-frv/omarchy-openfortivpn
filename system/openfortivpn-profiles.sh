@@ -126,9 +126,9 @@ check_route() {
   ROUTE_ERROR=""
 }
 
-# profiles_setting <line number> <key> <value>: a split or route line of the current section. Adds it to
-# PROFILE_SPLIT and PROFILE_ROUTES; an invalid one sets PROFILES_ERROR and returns 1
-profiles_setting() {
+# profiles_parse_setting <line number> <key> <value>: adds a split or route line of the current section to PROFILE_SPLIT
+# or PROFILE_ROUTES. An invalid one sets PROFILES_ERROR and returns 1
+profiles_parse_setting() {
   if [[ "$2" == route ]]; then
     check_route "$3" || profiles_error "$1" "$ROUTE_ERROR" || return 1
     ((${#PROFILE_ROUTES[@]} < PROFILE_ROUTES_MAX)) ||
@@ -168,7 +168,7 @@ profiles_parse() {
       elif ((${#PROFILES_NAMES[@]} == 0)); then
         profiles_error "$lineno" "'$key' before the first profile" || return 1
       fi
-      profiles_setting "$lineno" "$key" "$TRIMMED" || return 1
+      profiles_parse_setting "$lineno" "$key" "$TRIMMED" || return 1
       continue
     fi
 
@@ -255,7 +255,7 @@ profile_settings() {
       profiles_error "$lineno" "profile '$1' is defined twice" || return 1
     else
       profiles_trim "${line#*=}"
-      profiles_setting "$lineno" "$key" "$TRIMMED" || return 1
+      profiles_parse_setting "$lineno" "$key" "$TRIMMED" || return 1
     fi
   done
 }
