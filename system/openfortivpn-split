@@ -445,9 +445,10 @@ resolve_names() {
 }
 
 # update_addresses <name> [address]...: adds the answer to the known addresses of the name. They add up: connections
-# to an address that left DNS go on. The addresses of the answer move to the end, the oldest are dropped
+# to an address that left DNS go on. The addresses of the answer move to the end, the oldest are dropped. The other
+# half of MAX_ROUTES is for the latest answers: the list and the old addresses, one per name at least, get one half
 update_addresses() {
-  local name="$1" address
+  local name="$1" address limit=$(((MAX_ROUTES / 2 - ${#LIST[@]}) / ${#NAMES[@]} + 1))
   local -a known fresh=() merged=()
   local -A seen=()
   for address in "${@:2}"; do
@@ -464,6 +465,8 @@ update_addresses() {
   for address in "${known[@]}"; do
     [[ -n "${seen[$address]:-}" ]] || ! is_usable "$address" || merged+=("$address")
   done
+  # Without an answer these are the current ones
+  ((${#fresh[@]} == 0 || ${#merged[@]} <= limit)) || merged=("${merged[@]: -limit}")
   merged+=("${fresh[@]}")
   ((${#merged[@]} <= MAX_ADDRESSES)) || merged=("${merged[@]: -MAX_ADDRESSES}")
   ((${#merged[@]})) || warn "$name has no address: only DNS lookups for it and its subdomains use the VPN"

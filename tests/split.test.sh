@@ -1804,6 +1804,28 @@ test_too_many_routes() {
     "$STATUS $OUT $(sed -nE 's/^address (corp|git)\S* (10\.3\.0\.[89])$/\1 \2/p' <<<"$APPLIED" | paste -sd' ') $(
       grep -c 'proto 213' <<<"$TABLE")"
 
+  # DNS gives both names another address each time. The gateway, the DNS servers and the list leave room for 8 of them
+  local i statuses=""
+  new_split_case "split = true$(printf '\nroute = %s' {corp,git}.example.com 10.{11..15}.0.0/16)"
+  for i in {1..8}; do
+    set_answer 10.0.0.53 corp.example.com "10.3.0.$i"
+    set_answer 10.0.0.53 git.example.com "10.4.0.$i"
+    run_split -- bash -c 'source "$1"; MAX_ROUTES=16; main apply work' split-test "$SPLIT"
+    statuses+="$STATUS$OUT "
+  done
+  assert_eq "addresses that change all the time: the old ones do not use up the routes" "0 0 0 0 0 0 0 0 " "$statuses"
+  assert_eq "addresses that change all the time: the latest old one stays" \
+    "corp 10.3.0.7 corp 10.3.0.8 git 10.4.0.7 git 10.4.0.8" \
+    "$(sed -n 's/^address \([a-z]*\)\S*/\1/p' <<<"$APPLIED" | paste -sd' ')"
+
+  # More addresses in one answer than old ones may stay
+  set_answer 10.0.0.53 corp.example.com 10.3.1.{1,2,3}
+  for i in "the answer" "silent DNS"; do
+    run_split -- bash -c 'source "$1"; MAX_ROUTES=16 DNS_TIMEOUT=1; main apply work' split-test "$SPLIT"
+    assert_eq "addresses that change all the time, $i: the latest answer stays whole" \
+      "0  10.3.0.8 10.3.1.1 10.3.1.2 10.3.1.3" "$STATUS $OUT $(sed -n 's/^address corp\S* //p' <<<"$APPLIED" | paste -sd' ')"
+    rm -rf "${CASE:?}/dns.d"
+  done
 }
 
 # The profile file is read as the user, and its content is hostile
