@@ -237,8 +237,10 @@ With only `corp.example.com` in the list, `wiki.corp.example.com` gets its addre
 still goes out directly. To send it through the VPN, add the subnet its address is in, or add `wiki.corp.example.com`
 itself. A list therefore usually holds the company's domain and the subnets of its network.
 
-A name needs at least two parts and takes no `*`, since subdomains are covered anyway. Of a URL or `host:port`,
-`routes add` takes only the host. Subnets run from `/8` to `/32`.
+A name needs at least two parts, such as `corp.example.com`. A wildcard such as `*.corp.example.com` is not accepted:
+the name already sends DNS lookups for all its subdomains to the VPN, and the traffic to a subdomain goes through the
+VPN only when its address is in the list, as the subdomain itself or as a subnet. Of a URL or `host:port`, `routes add`
+takes only the host. Subnets run from `/8` to `/32`.
 
 ### Find out what is missing
 
