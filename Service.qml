@@ -304,18 +304,24 @@ Item {
     afterAction()
   }
 
-  // The toggle key from the widget settings; "" when switched off or invalid.
+  // The keys from the widget settings; "" when switched off or invalid. The
+  // panel key is off when it is the toggle key.
   readonly property string toggleKey: ToggleKey.validKeyChord(String(setting("toggleKey", ToggleKey.DEFAULT_TOGGLE_KEY)))
-  onToggleKeyChanged: bindToggleKey()
+  readonly property string panelKey: {
+    var key = ToggleKey.validKeyChord(String(setting("panelKey", ToggleKey.DEFAULT_PANEL_KEY)))
+    return key.toUpperCase() === root.toggleKey.toUpperCase() ? "" : key
+  }
+  onToggleKeyChanged: bindKeys()
+  onPanelKeyChanged: bindKeys()
 
-  // The plugin binds its key in Hyprland itself, as a custom event (see
-  // ToggleKey.toggleBindArgv), unless another bind already holds the chord: then
-  // the plugin's bind is removed and a notification names the other bind,
-  // once for each key and bind.
-  property string _keyNotified: ""
-  function bindToggleKey() {
-    if (root.toggleKey === "") {
-      Quickshell.execDetached(ToggleKey.toggleBindArgv(""))
+  // The plugin binds its keys in Hyprland itself (see ToggleKey.bindArgv),
+  // unless another bind already holds the chord: then the plugin's bind is
+  // removed and a notification names the other bind, once for each key and
+  // bind.
+  property var _keyNotified: ({})
+  function bindKeys() {
+    if (root.toggleKey === "" && root.panelKey === "") {
+      applyBinds("")
       return
     }
     if (bindsProcess.running) return
@@ -323,20 +329,25 @@ Item {
   }
 
   // The output of `hyprctl binds -j`; a failed or hung hyprctl gives none,
-  // and the key is bound without the check.
+  // and the keys are bound without the check.
   function applyBinds(binds) {
-    var by = ToggleKey.toggleKeyConflict(root.toggleKey, binds)
+    bindKey("toggleKey", root.toggleKey, ToggleKey.toggleBindArgv, binds)
+    bindKey("panelKey", root.panelKey, ToggleKey.panelBindArgv, binds)
+  }
+
+  function bindKey(setting, key, bindArgv, binds) {
+    var by = key === "" ? "" : ToggleKey.toggleKeyConflict(key, binds)
     if (by === "") {
-      root._keyNotified = ""
-      Quickshell.execDetached(ToggleKey.toggleBindArgv(root.toggleKey))
+      root._keyNotified[setting] = ""
+      Quickshell.execDetached(bindArgv(key))
       return
     }
-    Quickshell.execDetached(ToggleKey.toggleBindArgv(""))
-    console.warn("sergey-frv.openfortivpn: key", root.toggleKey, "is taken by", by)
-    var seen = root.toggleKey + "\n" + by
-    if (root._keyNotified === seen) return
-    root._keyNotified = seen
-    notify({ kind: "keyTaken", key: root.toggleKey, by: by })
+    Quickshell.execDetached(bindArgv(""))
+    console.warn("sergey-frv.openfortivpn: key", key, "is taken by", by)
+    var seen = key + "\n" + by
+    if (root._keyNotified[setting] === seen) return
+    root._keyNotified[setting] = seen
+    notify({ kind: "keyTaken", key: key, by: by, setting: setting })
   }
 
   CliProcess {
@@ -345,14 +356,17 @@ Item {
     onFinished: function(exitCode, output) { root.applyBinds(output) }
   }
 
-  Component.onCompleted: bindToggleKey()
-  Component.onDestruction: Quickshell.execDetached(ToggleKey.toggleBindArgv(""))
+  Component.onCompleted: bindKeys()
+  Component.onDestruction: {
+    Quickshell.execDetached(ToggleKey.toggleBindArgv(""))
+    Quickshell.execDetached(ToggleKey.panelBindArgv(""))
+  }
 
   Connections {
     target: Hyprland
     function onRawEvent(event) {
       if (!event) return
-      if (event.name === "configreloaded") root.bindToggleKey()
+      if (event.name === "configreloaded") root.bindKeys()
       else if (event.name === "custom" && event.data === ToggleKey.TOGGLE_EVENT) root.toggleTunnel()
     }
   }

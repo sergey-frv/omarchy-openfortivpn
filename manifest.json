@@ -24,7 +24,8 @@
       "refreshIntervalSec": 15,
       "notifyOnConnect": true,
       "publicIpLookup": true,
-      "toggleKey": "SUPER + ALT + V"
+      "toggleKey": "SUPER + ALT + V",
+      "panelKey": "SUPER + SHIFT + V"
     },
     "schema": [
       {
@@ -53,6 +54,12 @@
         "type": "string",
         "label": "Key that connects the last profile or disconnects (empty: none)",
         "defaultValue": "SUPER + ALT + V"
+      },
+      {
+        "key": "panelKey",
+        "type": "string",
+        "label": "Key that opens the panel (empty: none)",
+        "defaultValue": "SUPER + SHIFT + V"
       }
     ]
   }

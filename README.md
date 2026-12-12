@@ -154,6 +154,9 @@ version.
   not recognised. The key goes through the widget, so a disconnect from it is not reported as a dropped tunnel.
   Scripts reach the same toggle with `omarchy-shell sergey-frv.openfortivpn toggleVpn`; without a running shell,
   `fortivpn toggle` does it from the command line.
+- **Panel key**: `Super+Shift+V` opens and closes the panel, as `omarchy-shell shell toggle sergey-frv.openfortivpn`
+  does. It is bound and checked the same way as the toggle key; another chord goes to the `panelKey` setting, and an
+  empty value removes it.
 
 ### Login on another device
 

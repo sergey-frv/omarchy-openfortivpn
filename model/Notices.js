@@ -29,7 +29,11 @@ function noticeArgv(notice, tr) {
     body = String(notice.message || "")
   } else if (notice.kind === "keyTaken") {
     summary = Strings.fill(t("notify.keyTaken", "VPN key %1 is already taken"), ToggleKey.validKeyChord(notice.key))
-    body = Strings.fill(t("notify.keyTakenBody", "It runs: %1. Set another key: omarchy bar set sergey-frv.openfortivpn toggleKey \"SUPER + CTRL + V\""), String(notice.by || ""))
+    // The setting of the key: toggleKey or panelKey
+    var setting = notice.setting === "panelKey" ? "panelKey" : "toggleKey"
+    body = t("notify.keyTakenBody", "It runs: %1. Set another key: omarchy bar set sergey-frv.openfortivpn %2 \"SUPER + CTRL + SHIFT + V\"")
+      .replace("%2", function() { return setting })
+    body = Strings.fill(body, String(notice.by || ""))
   } else if (notice.kind === "changeFailed") {
     summary = Strings.fill(t("notify.changeFailed", "VPN %1: the split tunnel change failed"), profile)
     body = String(notice.message || "")

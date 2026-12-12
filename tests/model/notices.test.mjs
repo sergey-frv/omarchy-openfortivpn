@@ -31,6 +31,9 @@ test("noticeArgv for a taken key names the key and the bind that holds it", () =
   assert.equal(argv[0], "notify-send")
   assert.match(argv[4], /SUPER \+ CTRL \+ V/)
   assert.match(argv[5], /Clipboard/)
+  assert.match(argv[5], /set sergey-frv\.openfortivpn toggleKey /)
+  const panel = Notices.noticeArgv({ kind: "keyTaken", key: "SUPER + SHIFT + V", by: "%2 $1", setting: "panelKey" }, null)
+  assert.match(panel[5], /It runs: %2 \$1\. .* panelKey /)
 })
 
 test("the connected notification can be switched off; failures and drops cannot", () => {
