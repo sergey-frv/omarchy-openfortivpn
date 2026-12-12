@@ -6,6 +6,7 @@ import qs.Commons as Commons
 import qs.Ui
 import "model/Check.js" as Check
 import "model/Labels.js" as Labels
+import "model/Layout.js" as KeyLayout
 import "model/Profiles.js" as Profiles
 import "model/Split.js" as Split
 
@@ -409,7 +410,14 @@ Panel {
       onCloseRequested: { root.gPending = false; root.screenProfile !== "" ? root.closeRoutes() : root.close() }
       onDeleteRequested: { root.gPending = false; root.removeCursorRoute() }
       onTabRequested: function(direction) { root.switchPanel(direction) }
-      onTextKey: function(t) {
+      onTextKey: function(text) {
+        // The Russian layout: the keys the shell reads only as Latin letters
+        var t = KeyLayout.latinKey(text)
+        if (t !== text) {
+          if (t === "j" || t === "k") return keyCatcher.moveRequested(0, t === "j" ? 1 : -1)
+          if (t === "h" || t === "l") return keyCatcher.moveRequested(t === "l" ? 1 : -1, 0)
+          if (t === "x" || t === "X") return keyCatcher.deleteRequested()
+        }
         if (t === "g") {
           if (root.gPending) root.jumpCursor(false)
           root.gPending = !root.gPending
