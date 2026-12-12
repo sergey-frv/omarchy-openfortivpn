@@ -43,21 +43,23 @@ Item {
 
   property bool installed: false
   property bool installChecked: false
-  property var tracker: Status.initialTracker()
+  // The last good `fortivpn status`, see Status.parseStatus; null before the
+  // first one.
+  property var last: null
   property var profiles: []
   property string lastError: ""
 
-  // Raw CLI state of the last good status, and what the widget shows.
-  readonly property string vpnState: tracker.last ? tracker.last.state : "down"
-  readonly property string displayState: installChecked ? Status.displayState(installed, tracker) : "down"
-  readonly property string profile: Status.displayProfile(tracker)
-  readonly property string loginUrl: tracker.last && tracker.last.state === "connecting" ? tracker.last.url : ""
-  readonly property string message: Status.displayMessage(tracker)
-  // Address and start time of an up tunnel; "" and 0 in every other state.
-  readonly property string tunnelIp: tracker.last && tracker.last.state === "up" ? (tracker.last.ip || "") : ""
-  readonly property int tunnelSince: tracker.last && tracker.last.state === "up" ? (tracker.last.since || 0) : 0
-  // "full" or "split" while the tunnel is up, otherwise "".
-  readonly property string tunnelMode: Status.tunnelMode(tracker)
+  // The state of the CLI, and what the widget shows: also "missing".
+  readonly property string vpnState: last ? last.state : "down"
+  readonly property string displayState: !installChecked ? "down" : installed ? vpnState : "missing"
+  readonly property string profile: last ? last.profile : ""
+  readonly property string loginUrl: vpnState === "connecting" ? last.url : ""
+  readonly property string message: vpnState === "failed" ? last.message : ""
+  // Address, start time and mode ("full" or "split") of an up tunnel; parseStatus
+  // leaves them empty in every other state.
+  readonly property string tunnelIp: last ? last.ip : ""
+  readonly property int tunnelSince: last ? last.since : 0
+  readonly property string tunnelMode: last ? last.mode : ""
   readonly property bool notifyOnConnect: setting("notifyOnConnect", true) !== false
   // The address the internet sees behind the tunnel while it is up, from one
   // lookup per connect (see refreshPublicIp); off with the publicIpLookup
@@ -66,7 +68,6 @@ Item {
   property string publicIp: ""
   property bool publicIpChecked: false
   property real _publicIpAt: 0
-  property string _publicIpOutput: ""
   readonly property bool busy: installedProcess.running || statusProcess.running || profilesProcess.running
 
   // Polls left at the fast rate after an action, so the state change that
@@ -158,15 +159,15 @@ Item {
       return
     }
     var prevState = root.vpnState
-    var sameTunnel = Status.sameTunnel(root.tracker.last, parsed)
-    var step = Status.reduceStatus(root.tracker, parsed, root.expectingDrop)
-    root.tracker = step.tracker
+    var sameTunnel = Status.sameTunnel(root.last, parsed)
+    var notice = Status.transitionNotice(root.last, parsed, root.expectingDrop)
+    root.last = parsed
     root.lastError = ""
     if (root.expectingDrop && parsed.state !== prevState) {
       root.expectingDrop = false
       expectDropTimer.stop()
     }
-    notify(step.notice)
+    notify(notice)
     // A new tunnel, or another profile's, routes differently: look again.
     if (parsed.state !== "up") clearPublicIp()
     else if (!sameTunnel) refreshPublicIp(true)
@@ -273,14 +274,6 @@ Item {
     return true
   }
 
-  function copyIp() {
-    return copyAddress(root.tunnelIp)
-  }
-
-  function copyPublicIp() {
-    return copyAddress(root.publicIp)
-  }
-
   function notify(notice) {
     if (!Notices.wantsNotice(notice, root.notifyOnConnect)) return
     var argv = Notices.noticeArgv(notice, root.tr)
@@ -295,9 +288,8 @@ Item {
   function up(name) {
     var target = Values.validProfile(name)
     if (!root.installed || target === "") return
-    root.expectingDrop = root.vpnState === "up" && target !== (root.tracker.last ? root.tracker.last.profile : "")
+    root.expectingDrop = root.vpnState === "up" && target !== root.profile
     if (root.expectingDrop) expectDropTimer.restart()
-    root.tracker = Status.acknowledgeFailure(root.tracker)
     // Detached: `fortivpn up` waits for the SAML login and must outlive a
     // plugin reload.
     Quickshell.execDetached([root.cliPath, "up", target])
@@ -308,7 +300,6 @@ Item {
     if (!root.installed) return
     root.expectingDrop = root.vpnState === "up"
     if (root.expectingDrop) expectDropTimer.restart()
-    root.tracker = Status.acknowledgeFailure(root.tracker)
     Quickshell.execDetached([root.cliPath, "down"])
     afterAction()
   }
@@ -321,7 +312,6 @@ Item {
   // ToggleKey.toggleBindArgv), unless another bind already holds the chord: then
   // the plugin's bind is removed and a notification names the other bind,
   // once for each key and bind.
-  property string _bindsOutput: ""
   property string _keyNotified: ""
   function bindToggleKey() {
     if (root.toggleKey === "") {
@@ -329,12 +319,13 @@ Item {
       return
     }
     if (bindsProcess.running) return
-    root._bindsOutput = ""
     bindsProcess.running = true
   }
 
-  function applyBinds() {
-    var by = ToggleKey.toggleKeyConflict(root.toggleKey, root._bindsOutput)
+  // The output of `hyprctl binds -j`; a failed or hung hyprctl gives none,
+  // and the key is bound without the check.
+  function applyBinds(binds) {
+    var by = ToggleKey.toggleKeyConflict(root.toggleKey, binds)
     if (by === "") {
       root._keyNotified = ""
       Quickshell.execDetached(ToggleKey.toggleBindArgv(root.toggleKey))
@@ -348,15 +339,10 @@ Item {
     notify({ kind: "keyTaken", key: root.toggleKey, by: by })
   }
 
-  Process {
+  CliProcess {
     id: bindsProcess
-    running: false
     command: ["hyprctl", "binds", "-j"]
-    stdout: StdioCollector { id: bindsStdout; waitForEnd: true; onStreamFinished: root._bindsOutput = text }
-    onExited: function(exitCode) {
-      root._bindsOutput = String(bindsStdout.text || root._bindsOutput || "")
-      root.applyBinds()
-    }
+    onFinished: function(exitCode, output) { root.applyBinds(output) }
   }
 
   Component.onCompleted: bindToggleKey()
@@ -376,7 +362,6 @@ Item {
   function upLast() {
     if (!root.installed) return
     root.expectingDrop = false
-    root.tracker = Status.acknowledgeFailure(root.tracker)
     // Detached, as in up().
     Quickshell.execDetached([root.cliPath, "up", "--last"])
     afterAction()
@@ -435,7 +420,7 @@ Item {
       root.installed = exitCode === 0
       root.installChecked = true
       if (!root.installed) {
-        root.tracker = Status.initialTracker()
+        root.last = null
         root.profiles = []
         root.lastError = ""
         return
@@ -456,16 +441,12 @@ Item {
     }
   }
 
-  Process {
+  CliProcess {
     id: publicIpProcess
-    running: false
-    command: []
-    stdout: StdioCollector { id: publicIpStdout; waitForEnd: true; onStreamFinished: root._publicIpOutput = text }
-    onStarted: root._publicIpOutput = ""
-    onExited: function(exitCode) {
+    onFinished: function(exitCode, output) {
       // An answer that arrives after the tunnel went down is dropped.
       if (root.vpnState !== "up") return
-      root.publicIp = exitCode === 0 ? PublicIp.parseTrace(String(publicIpStdout.text || root._publicIpOutput || "")) : ""
+      root.publicIp = exitCode === 0 ? PublicIp.parseTrace(output) : ""
       root.publicIpChecked = true
       root._publicIpAt = Date.now()
     }

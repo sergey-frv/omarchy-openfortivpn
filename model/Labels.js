@@ -1,6 +1,5 @@
 // How the state looks on the bar and in the panel: the icon, the texts, the time.
 .import "Strings.js" as Strings
-.import "Values.js" as Values
 
 // Shield in every state; color and motion carry the state.
 //   tone: "dim" | "normal" | "accent" | "error"; "normal" is the color of the other bar icons
@@ -26,20 +25,18 @@ function stateLabel(state, tr) {
 }
 
 // "VPN: work — connected" or "VPN: disconnected". The bar tooltip renders
-// plain text; the profile is a validated name anyway.
+// plain text; the profile has passed parseStatus.
 function tooltipText(state, profile, tr) {
   var t = Strings.translator(tr)
   var label = stateLabel(state, tr)
-  var name = Values.validProfile(profile)
-  if (name !== "" && state !== "missing") {
-    return Strings.fill(t("tooltip.withProfile", "VPN: %1 — %2").replace("%2", function() { return label }), name)
+  if (profile !== "" && state !== "missing") {
+    return Strings.fill(t("tooltip.withProfile", "VPN: %1 — %2").replace("%2", function() { return label }), profile)
   }
   return Strings.fill(t("tooltip.noProfile", "VPN: %1"), label)
 }
 
-// Elapsed time as h:mm:ss, or m:ss under an hour; "" when unknown.
+// Elapsed time as h:mm:ss, or m:ss under an hour.
 function formatUptime(seconds) {
-  if (typeof seconds !== "number" || !isFinite(seconds) || seconds < 0) return ""
   var s = Math.floor(seconds)
   var h = Math.floor(s / 3600)
   var m = Math.floor((s % 3600) / 60)
@@ -49,10 +46,9 @@ function formatUptime(seconds) {
   return h > 0 ? h + ":" + mm + ":" + ss : mm + ":" + ss
 }
 
-// How long an up tunnel has been up, for the panel header. A clock behind
-// `since` shows nothing rather than a negative time.
+// How long an up tunnel has been up, for the panel header: `since` is 0 when
+// the CLI knows no start, and a clock behind it shows nothing rather than a
+// negative time.
 function uptimeText(since, nowSec) {
-  var start = Values.validSince(since)
-  if (start === 0 || typeof nowSec !== "number" || nowSec < start) return ""
-  return formatUptime(nowSec - start)
+  return since === 0 || nowSec < since ? "" : formatUptime(nowSec - since)
 }

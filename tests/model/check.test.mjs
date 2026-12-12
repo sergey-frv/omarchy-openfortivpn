@@ -69,22 +69,11 @@ test("parseCheck accepts the CLI contract, null becomes an empty text", () => {
   assert.equal(address.fix, "")
 })
 
-test("parseCheck rejects what is not the contract and bounds the reason of a failure", () => {
+test("parseCheck rejects what is not a check and bounds the reason of a failure", () => {
   const bad = [undefined, "", "{", "[]", "null", "42", "Error: VPN is not connected",
     checkJson(c => { c.more = "x".repeat(70000) })]
-  for (const port of [null, "443", 0, 65536, 1.5, -1]) bad.push(checkJson(c => { c.port = port }))
-  for (const dns of [null, [], "x"]) bad.push(checkJson(c => { c.dns = dns }))
-  for (const status of [MARKUP, "", 5, "x".repeat(40)]) bad.push(checkJson(c => { c.dns.status = status }))
-  for (const list of [null, "192.0.2.53", [MARKUP], [5]]) {
-    bad.push(checkJson(c => { c.dns.addresses = list }))
-  }
-  for (const tcp of [null, [], { ok: "true", address: null, error: null }, { ok: true, address: null, error: null },
-    { ok: false, address: MARKUP, error: "x" }]) {
-    bad.push(checkJson(c => { c.tcp = tcp }))
-  }
-  for (const path of ["", "both", MARKUP, 1]) bad.push(checkJson(c => { c.path = path }))
-  for (const listed of [undefined, "", "true", 1]) bad.push(checkJson(c => { c.listed = listed }))
-  for (const fix of [undefined, "", "remove", MARKUP]) bad.push(checkJson(c => { c.fix = fix }))
+  for (const dns of [null, [], "x", { status: "NOERROR" }]) bad.push(checkJson(c => { c.dns = dns }))
+  for (const tcp of [null, [], "x"]) bad.push(checkJson(c => { c.tcp = tcp }))
   for (const raw of bad) assert.equal(Check.parseCheck(raw).ok, false, String(raw).slice(0, 300))
 
   const long = Check.parseCheck(checkJson(c => { c.tcp = { ok: false, address: "192.0.2.10", error: "a\nb\u001b[31m" + "x".repeat(1000) } }))

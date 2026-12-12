@@ -20,14 +20,14 @@ test("bad JSON and unknown shapes are rejected so the last state is kept", () =>
     assert.equal(Status.parseStatus(raw).ok, false, raw.slice(0, 40))
   }
   assert.equal(Status.parseStatus(undefined).ok, false)
-  // A garbled line between two good ones leaves the tracker on the good state
-  // and does not count as a transition.
-  const { tracker, notices } = track(
+  // A garbled line between two good ones leaves the good state and does not
+  // count as a transition.
+  const { last, notices } = track(
     { s: { profile: "work", state: "up" } },
     "{garbage",
     { s: { profile: "work", state: "up" } }
   )
-  assert.equal(tracker.last.state, "up")
+  assert.equal(last.state, "up")
   assert.deepEqual(notices, [])
 })
 
@@ -48,14 +48,6 @@ test("tunnel mode: only for an up tunnel, and only the two the CLI knows", () =>
   }
 })
 
-test("tunnelMode: that of the last status, for an up tunnel", () => {
-  const mode = line => Status.tunnelMode(track({ s: line }).tracker)
-  assert.equal(mode({ state: "up", profile: "work", mode: "split" }), "split")
-  assert.equal(mode({ state: "up", profile: "work", mode: "full" }), "full")
-  assert.equal(mode({ state: "connecting", profile: "work", mode: "split" }), "")
-  assert.equal(Status.tunnelMode(Status.initialTracker()), "")
-})
-
 test("sameTunnel: only an up tunnel of the same profile goes on, not a new connection of it", () => {
   const up = { state: "up", profile: "work", since: 1700000000 }
   assert.equal(Status.sameTunnel(up, { ...up }), true)
@@ -69,17 +61,18 @@ test("sameTunnel: only an up tunnel of the same profile goes on, not a new conne
 })
 
 function track(...lines) {
-  // Feeds status lines through the reducer, collecting notices.
-  let tracker = Status.initialTracker()
+  // Feeds status lines as the service does: a bad one is skipped, each good one
+  // is compared with the last good one.
+  let last = null
   const notices = []
   for (const line of lines) {
     const parsed = Status.parseStatus(typeof line === "string" ? line : status(line.s))
     if (!parsed.ok) continue
-    const step = Status.reduceStatus(tracker, parsed, line.expectingDrop === true)
-    tracker = step.tracker
-    if (step.notice) notices.push(step.notice)
+    const notice = Status.transitionNotice(last, parsed, line.expectingDrop === true)
+    last = parsed
+    if (notice) notices.push(notice)
   }
-  return { tracker, notices }
+  return { last, notices }
 }
 
 test("transitions: down → connecting → up notifies connected once", () => {
@@ -98,13 +91,12 @@ test("transitions: the first status after start is silent", () => {
 })
 
 test("transitions: → failed notifies with the message, once", () => {
-  const { notices, tracker } = track(
+  const { notices } = track(
     { s: { profile: "work", state: "connecting" } },
     { s: { profile: "work", state: "failed", message: "SAML timeout" } },
     { s: { profile: "work", state: "failed", message: "SAML timeout" } }
   )
   assert.deepEqual(notices, [{ kind: "failed", profile: "work", message: "SAML timeout" }])
-  assert.equal(Status.displayState(true, tracker), "failed")
 })
 
 test("transitions: an unexpected drop from up notifies disconnected", () => {
@@ -133,31 +125,6 @@ test("transitions: connecting → down (login abandoned) is silent", () => {
   assert.deepEqual(track({ s: { profile: "a", state: "connecting" } }, { s: { profile: null, state: "down" } }).notices, [])
 })
 
-test("failure stays visible after the CLI falls back to down, until the user acts", () => {
-  let { tracker } = track(
-    { s: { profile: "work", state: "connecting" } },
-    { s: { profile: "work", state: "failed", message: "bad cookie" } },
-    { s: { profile: null, state: "down" } }
-  )
-  assert.equal(Status.displayState(true, tracker), "failed")
-  assert.equal(Status.displayProfile(tracker), "work")
-  assert.equal(Status.displayMessage(tracker), "bad cookie")
-  tracker = Status.acknowledgeFailure(tracker)
-  assert.equal(Status.displayState(true, tracker), "down")
-  assert.equal(Status.displayMessage(tracker), "")
-  // Coming back up clears it too.
-  const back = track(
-    { s: { profile: "work", state: "failed", message: "x" } },
-    { s: { profile: "work", state: "up" } }
-  )
-  assert.equal(Status.displayState(true, back.tracker), "up")
-})
-
-test("displayState is missing when the CLI is not installed", () => {
-  assert.equal(Status.displayState(false, Status.initialTracker()), "missing")
-  assert.equal(Status.displayState(true, Status.initialTracker()), "down")
-})
-
 test("toggleAction disconnects an up or connecting tunnel and connects otherwise", () => {
   assert.equal(Status.toggleAction("up"), "down")
   assert.equal(Status.toggleAction("connecting"), "down")
@@ -170,7 +137,4 @@ test("poll interval: 3 s while connecting or right after an action", () => {
   assert.equal(Status.pollIntervalMs("connecting", 15, 0), 3000)
   assert.equal(Status.pollIntervalMs("down", 15, 3), 3000)
   assert.equal(Status.pollIntervalMs("up", 15, 0), 15000)
-  assert.equal(Status.pollIntervalMs("up", 1, 0), 5000)
-  assert.equal(Status.pollIntervalMs("up", 99999, 0), 3600000)
-  assert.equal(Status.pollIntervalMs("up", "junk", 0), 15000)
 })

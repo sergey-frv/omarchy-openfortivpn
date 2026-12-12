@@ -36,7 +36,6 @@ UNIT_DIR="/etc/systemd/system"
 SAML_URL_RE="Authenticate at '(https?://[^']+)'"
 # The characters openfortivpn accepts in a SAML id: ASCII alphanumerics and '-'
 SAML_ID_CHARS="[${ASCII_ALNUM}-]"
-SAML_ID_RE="^${SAML_ID_CHARS}+\$"
 # The redirect that ends the SAML login, as pasted: [http://](127.0.0.1|localhost):8020/?id=<id>[&…]
 SAML_REDIRECT_RE='^[[:space:]]*(http://)?(127\.0\.0\.1|localhost):'"$SAML_PORT"'/\?id=('"$SAML_ID_CHARS"'+)(&[^[:space:]]*)?[[:space:]]*$'
 # openfortivpn reads the request with one read() of at most 1023 bytes and needs the delimiter after the id in it:
@@ -271,15 +270,12 @@ saml_redirect_id() {
 # The URL goes to curl as config on stdin: the id is a bearer token for the gateway, so it stays off the
 # command line and away from any proxy. A refused connection is retried every 0.5 s for about 5 s.
 # openfortivpn answers every request it reads with 200 OK, also one it rejects, so the answer tells only that the
-# request reached the listener; saml_redirect_id lets through only ids openfortivpn accepts.
+# request reached the listener. Takes only an id saml_redirect_id has returned: it lets through only ids openfortivpn
+# accepts, and they cannot break out of the quotes of the config.
 # Returns 0 when the request reached the listener, 1 when the connection is still refused after the retries,
-# 2 for an invalid id or any other failure, with the reason printed: the request may have reached openfortivpn
+# 2 for any other failure, with the reason printed: the request may have reached openfortivpn
 deliver_saml_id() {
   local id="$1" err rc try tries=10
-  if [[ ! "$id" =~ $SAML_ID_RE ]] || ((${#id} > SAML_ID_MAX)); then
-    printf 'Could not hand the redirect to openfortivpn: invalid id\n' >&2
-    return 2
-  fi
 
   for ((try = 1; ; try++)); do
     rc=0

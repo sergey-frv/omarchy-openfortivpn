@@ -18,5 +18,4 @@ test("parseProfiles drops invalid names, folds duplicates and bounds the list", 
 test("displayProfiles adds the current profile when the list lags", () => {
   assert.deepEqual(Profiles.displayProfiles(["a", "b"], "c"), ["c", "a", "b"])
   assert.deepEqual(Profiles.displayProfiles(["a", "b"], "a"), ["a", "b"])
-  assert.deepEqual(Profiles.displayProfiles(null, ""), [])
 })

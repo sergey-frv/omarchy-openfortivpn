@@ -35,21 +35,6 @@ function validIp(value) {
   return value
 }
 
-function areIpv4(list) {
-  return Array.isArray(list) && list.every(function(value) { return validIpv4(value) !== "" })
-}
-
-// Whether the text can stand in the split tunnel list: a name, an address or
-// a subnet. Reserved ranges and host bits are left to the CLI.
-function isRoute(value) {
-  if (typeof value !== "string" || value.length > 253) return false
-  if (validIpv4(value) !== "") return true
-  var slash = value.indexOf("/")
-  if (slash !== -1) return validIpv4(value.substring(0, slash)) !== "" && /^\/\d{1,2}$/.test(value.substring(slash))
-  // 10.0.0.256 is not a name
-  return /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(value) && /[a-z][^.]*$/.test(value)
-}
-
 // Unix seconds the tunnel came up, or 0 for anything that is not one.
 function validSince(value) {
   if (typeof value !== "number" || !isFinite(value) || value <= 0 || value >= MAX_SINCE) return 0

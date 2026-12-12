@@ -63,7 +63,6 @@ HALVES=(0.0.0.0/1 128.0.0.0/1)
 LOCK_TIMEOUT=15   # seconds
 SOURCE_TIMEOUT=5  # seconds
 DNS_TIMEOUT=10    # seconds for all names together
-DNS_PARALLEL=32   # names asked at once
 MAX_ADDRESSES=64  # per name
 MAX_ROUTES=2048   # twice PROFILE_ROUTES_MAX: room for the DNS servers and for names with several addresses
 
@@ -364,80 +363,62 @@ on_signal() {
 
 # query_name <name> <deadline in SECONDS>: asks DNS_SERVERS in turn, from TUNNEL_IP, and prints the name and the IPv4
 # addresses of the first answer that has any. The output of dig also holds aliases and messages.
-# Returns 1 when it is worth asking again: every server was asked and none replied. Returns 0 otherwise, also without an
-# address, and when the time is over, which ends the loop of query_names.
+# When no server replies, a packet may be lost: the servers are asked again until the deadline, unless the name has
+# addresses from before. An answer without an address is final.
 # The names must not leave through another interface when the tunnel ends meanwhile: dig sends from the address of ppp0,
 # which the kernel refuses without the interface, and a server whose route has gone is not asked.
 # shortcut: a route that moves in the milliseconds between that check and the query is not noticed, as in ask_dns of
 # `fortivpn`; use an option of dig that binds to the interface when it gets one
 query_name() {
-  local server left answer status silent=1
-  for server in "${DNS_SERVERS[@]}"; do
-    left=$(($2 - SECONDS)) status=0
-    ((left > 0)) || return 0 # no time to ask again
-    # No use to ask again: the route comes back with the next refresh
-    [[ "$(ip -4 route get "$server" from "$TUNNEL_IP" 2>/dev/null)" == *" dev $TUNNEL "* ]] || {
-      silent=""
-      continue
-    }
-    answer="$(
-      timeout "$left" dig -r -b "$TUNNEL_IP" "@$server" +short +time=2 +tries=1 -q "$1" -t A 2>/dev/null |
-        grep -m "$MAX_ADDRESSES" -Ex '[0-9]{1,3}(\.[0-9]{1,3}){3}'
-      exit "${PIPESTATUS[0]}"
-    )" || status=$?
-    if [[ -n "$answer" ]]; then
-      printf '%s\n' "$1 ${answer//$'\n'/ }"
-      return 0
-    fi
-    # 9: no reply
-    ((status == 9)) || silent=""
-  done
-  [[ -z "$silent" ]]
-}
-
-# query_names <deadline in SECONDS> <name>...: query_name for one name after another. When no server replies, a packet
-# may be lost: after all the names, the silent ones are asked for again until the deadline, unless they have addresses
-# from before. An answer without an address is final
-query_names() {
-  local deadline="$1" name
-  local -a names=("${@:2}") silent
-  while ((${#names[@]})); do
-    silent=()
-    for name in "${names[@]}"; do
-      query_name "$name" "$deadline" || [[ -n "${ADDRESSES[$name]:-}" ]] || silent+=("$name")
+  local server left answer status silent
+  while ((SECONDS < $2)); do
+    silent=1
+    for server in "${DNS_SERVERS[@]}"; do
+      left=$(($2 - SECONDS)) status=0
+      ((left > 0)) || return 0 # no time to ask again
+      # No use to ask again: the route comes back with the next refresh
+      [[ "$(ip -4 route get "$server" from "$TUNNEL_IP" 2>/dev/null)" == *" dev $TUNNEL "* ]] || {
+        silent=""
+        continue
+      }
+      answer="$(
+        timeout "$left" dig -r -b "$TUNNEL_IP" "@$server" +short +time=2 +tries=1 -q "$1" -t A 2>/dev/null |
+          grep -m "$MAX_ADDRESSES" -Ex '[0-9]{1,3}(\.[0-9]{1,3}){3}'
+        exit "${PIPESTATUS[0]}"
+      )" || status=$?
+      if [[ -n "$answer" ]]; then
+        printf '%s\n' "$1 ${answer//$'\n'/ }"
+        return 0
+      fi
+      # 9: no reply
+      ((status == 9)) || silent=""
     done
-    names=("${silent[@]}")
+    [[ -n "$silent" && -z "${ADDRESSES[$1]:-}" ]] || return 0
     # A server that refuses the packets fails at once
-    ((${#names[@]} == 0)) || sleep 0.5
+    sleep 0.5
   done
 }
 
-# resolve_names: asks the DNS servers for all NAMES and updates ADDRESSES. DNS_PARALLEL processes share the names, so
-# a silent name delays only the few names of its own process.
-# shortcut: a process with several silent names may have no time for the rest, a random first name gives them a turn in
-# a later refresh; raise DNS_PARALLEL when lists of more than 32 names often have many silent ones
+# resolve_names: asks the DNS servers for all NAMES and updates ADDRESSES. One process per name, so a silent name delays
+# only itself. Each answer is one line shorter than PIPE_BUF, so the lines of the processes do not mix.
+# shortcut: a list of hundreds of names starts as many dig at once; ask them in batches when such lists appear
 resolve_names() {
-  local deadline=$((SECONDS + DNS_TIMEOUT)) count="${#NAMES[@]}" first i j name addresses fd output
-  local -a names share fds=() answer
+  local deadline=$((SECONDS + DNS_TIMEOUT)) name addresses fd output
+  local -a answer
   local -A answers=()
-  ((count)) || return 0
+  ((${#NAMES[@]})) || return 0
   output="$(ip -4 -o addr show dev "$TUNNEL" 2>&1 9>&-)" || fail "cannot read the address of $TUNNEL: $output"
   # "7: ppp0    inet 10.0.0.1 peer …"
   read -r _ _ _ TUNNEL_IP _ <<<"$output"
   TUNNEL_IP="${TUNNEL_IP%/*}"
   [[ -n "$TUNNEL_IP" ]] || fail "$TUNNEL has no IPv4 address"
-  first=$((RANDOM % count))
-  names=("${NAMES[@]:first}" "${NAMES[@]:0:first}")
-  for ((i = 0; i < DNS_PARALLEL && i < count; i++)); do
-    share=()
-    for ((j = i; j < count; j += DNS_PARALLEL)); do share+=("${names[j]}"); done
-    exec {fd}< <(exec 9>&-; query_names "$deadline" "${share[@]}")
-    fds+=("$fd")
-  done
-  for fd in "${fds[@]}"; do
-    while read -r name addresses; do answers[$name]="$addresses"; done <&"$fd"
-    exec {fd}<&-
-  done
+  exec {fd}< <(
+    exec 9>&-
+    for name in "${NAMES[@]}"; do query_name "$name" "$deadline" & done
+    wait
+  )
+  while read -r name addresses; do answers[$name]="$addresses"; done <&"$fd"
+  exec {fd}<&-
   for name in "${NAMES[@]}"; do
     read -ra answer <<<"${answers[$name]:-}"
     update_addresses "$name" "${answer[@]}"

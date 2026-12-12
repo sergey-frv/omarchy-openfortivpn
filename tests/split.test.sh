@@ -521,8 +521,6 @@ test_edit_split() {
   assert_same "split off without a split line: nothing to change" $'work | a |\r\n' \
     'edit profiles_set_split "$1" work false'
   assert_same "split on when it is on: nothing to change" "$EDITED" 'edit profiles_set_split "$1" work true'
-  assert_edit_error "split with another value" "$EDITED" 'edit profiles_set_split "$1" work yes' \
-    "invalid split 'yes': expected true or false"
 }
 
 test_edit_bytes() {
@@ -1303,7 +1301,7 @@ $GATEWAY_ROUTE" "no "
   assert_applied "a DNS server with the address of the router, full" "$FULL_ROUTES" "yes ~."
 }
 
-# 40 names, more than are asked at once, and a DNS that does not answer in time
+# 40 names at once, and a DNS that does not answer in time
 test_dns_parallel() {
   local names=({1..40}) started
   names=("${names[@]/%/.example.com}")
@@ -1333,19 +1331,6 @@ test_dns_parallel() {
   assert_eq "40 names, one is silent: the only warning" \
     "WARN:   $dead has no address: only DNS lookups for it and its subdomains use the VPN" "$OUT"
   assert_eq "40 names, one is silent: the time is limited" 1 "$((${EPOCHREALTIME/./} - ${started/./} < 8000000))"
-
-  # There is time for one of two names: the second in the list gets its turn too. 20 runs: the order is random
-  new_split_case $'split = true\nroute = dead.example.com\nroute = corp.example.com'
-  echo 10.0.0.53 >"$CASE/dns"
-  set_answer 10.0.0.53 corp.example.com 10.2.0.10
-  for _ in {1..20}; do
-    run_split DIG_SILENT=dead.example.com -- bash -c '
-      source "$1"
-      DNS_TIMEOUT=1 DNS_PARALLEL=1
-      main apply work' split-test "$SPLIT"
-    [[ "$APPLIED" != *$'\naddress '* ]] || break
-  done
-  assert_contains "no time for all names: not always the same ones lose" "address corp.example.com 10.2.0.10" "$APPLIED"
 }
 
 test_transitions() {

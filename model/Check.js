@@ -16,6 +16,9 @@ function checkArgv(cli, profile, text) {
 //   { ok: true, port, dns: { status, addresses },
 //     tcp: { ok, address, error }, path, listed, fix }
 // ok says that the output is a result; tcp.ok that the connection was made.
+// The CLI builds this JSON from values it has checked, so only the parts the
+// panel would trip over are checked here, and the text of a failure, which
+// comes from curl.
 // dns.status is the answer of the server (NOERROR, NXDOMAIN, ...), TIMEOUT
 // without one, "" when the host is an address. tcp.address is the last
 // address tried, "" when there was none. path is where applications go now:
@@ -29,19 +32,13 @@ function parseCheck(raw) {
   var data = parsed.data
   var dns = data.dns
   var tcp = data.tcp
-  if (typeof data.port !== "number" || data.port % 1 !== 0 || data.port < 1 || data.port > 65535) return { ok: false, error: "check without a port" }
-  if (!Cli.isObject(dns) || !Values.areIpv4(dns.addresses)) return { ok: false, error: "check without DNS" }
-  if (dns.status !== null && (typeof dns.status !== "string" || !/^[A-Z0-9]{1,20}$/.test(dns.status))) return { ok: false, error: "unknown DNS status" }
-  if (!Cli.isObject(tcp) || typeof tcp.ok !== "boolean") return { ok: false, error: "check without TCP" }
-  if (Values.validIpv4(tcp.address) === "" && (tcp.ok || tcp.address !== null)) return { ok: false, error: "check without a TCP address" }
-  if (["vpn", "direct", null].indexOf(data.path) === -1) return { ok: false, error: "unknown path" }
-  if ([true, false, null].indexOf(data.listed) === -1) return { ok: false, error: "unknown listed" }
-  if (["add", "apply", null].indexOf(data.fix) === -1) return { ok: false, error: "unknown fix" }
+  if (!Cli.isObject(dns) || !Array.isArray(dns.addresses)) return { ok: false, error: "check without DNS" }
+  if (!Cli.isObject(tcp)) return { ok: false, error: "check without TCP" }
   return {
     ok: true,
     port: data.port,
     dns: { status: dns.status || "", addresses: dns.addresses },
-    tcp: { ok: tcp.ok, address: tcp.address || "", error: Strings.cleanText(tcp.error, Strings.MAX_MESSAGE) },
+    tcp: { ok: tcp.ok === true, address: tcp.address || "", error: Strings.cleanText(tcp.error, Strings.MAX_MESSAGE) },
     path: data.path || "",
     listed: data.listed,
     fix: data.fix || ""

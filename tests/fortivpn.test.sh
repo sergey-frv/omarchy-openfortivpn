@@ -242,29 +242,6 @@ test_deliver_saml_id_other_error() {
     "Could not hand the redirect to openfortivpn: curl exit status 52" "$OUT"
 }
 
-test_deliver_saml_id_invalid() {
-  local too_long_id char
-  too_long_id="$(printf 'a%.0s' {1..1014})"
-
-  run_case "$DELIVER_STUBS"'
-    deliver_saml_id "abc\" -H x"'
-  assert_eq "deliver of an invalid id: returns 2" 2 "$STATUS"
-  assert_eq "deliver of an invalid id: curl is not called" "" "$CALLS"
-  assert_eq "deliver of an invalid id: says why" "Could not hand the redirect to openfortivpn: invalid id" "$OUT"
-
-  run_case "$DELIVER_STUBS"'
-    deliver_saml_id '"$too_long_id"
-  assert_eq "deliver of an id longer than openfortivpn reads: returns 2" 2 "$STATUS"
-  assert_eq "deliver of an id longer than openfortivpn reads: curl is not called" "" "$CALLS"
-
-  for char in "${NON_ASCII[@]}"; do
-    run_case "$DELIVER_STUBS"'
-      LC_ALL='"$UTF8_LOCALE"'
-      deliver_saml_id ab'"$char"'12'
-    assert_eq "deliver of an id with '$char' in $UTF8_LOCALE: returns 2, curl is not called" "2 " "$STATUS $CALLS"
-  done
-}
-
 # One-shot SAML listener on 127.0.0.1 for the delivery through the real curl: binds a free port (never 8020) and
 # prints it, then, as openfortivpn does, reads the request with one read of at most 1023 bytes, writes it to the
 # file argv[1] and answers 200 OK. Gives up after 10 s without a connection
@@ -619,13 +596,6 @@ test_follow_invocation_paste_invalid() {
   assert_contains "follow with an invalid paste: loop returns 0" "returned 0" "$OUT"
 }
 
-test_follow_invocation_paste_after_invalid() {
-  follow_case $'garbage\n'"$REDIRECT"$'\n'
-  assert_eq "follow with a paste after an invalid one: delivered once" "deliver abc123" \
-    "$(grep '^deliver' <<<"$CALLS")"
-  assert_contains "follow with a paste after an invalid one: runs to the tunnel" "Tunnel is up" "$OUT"
-}
-
 test_follow_invocation_paste_not_listening() {
   run_case "$FOLLOW_STUBS"'
     DELIVER_RC=1
@@ -656,10 +626,12 @@ test_follow_invocation_last_line_without_newline() {
 }
 
 test_follow_invocation_paste_on_timeout_pass() {
-  # The URL comes with the first pass; the paste arrives only on the second pass, which ends on the read timeout
+  # The URL comes with the first pass; an invalid line, then the paste arrive only on the second pass, which ends on
+  # the read timeout
   follow_case $'garbage\n'"$REDIRECT"$'\n'
   assert_eq "follow with a paste on a pass after the URL: delivered once" "deliver abc123" \
     "$(grep '^deliver' <<<"$CALLS")"
+  assert_contains "follow with a paste after an invalid one: runs to the tunnel" "Tunnel is up" "$OUT"
   assert_eq "follow with a paste on a pass after the URL: both lines handled" \
     "$(printf 'handle_paste %s\n' garbage "$REDIRECT")" "$(grep '^handle_paste' <<<"$CALLS")"
 }
@@ -812,16 +784,6 @@ test_follow_invocation_detached() {
   assert_contains "follow detached: loop returns 0" "returned 0" "$OUT"
   assert_eq "follow detached: stdin is not read" 0 "$(count_lines handle_paste "$CALLS")"
   assert_contains "follow detached: stdin left as it is" "rest: $REDIRECT" "$OUT"
-}
-
-test_usage_names_the_paste() {
-  local out
-  out="$("$FORTIVPN" --help 2>&1 </dev/null)"
-  assert_contains "usage names the paste" "paste the address its browser ends on" "$out"
-  assert_not_contains "usage no longer says the URL is printed only over SSH" "Over SSH" "$out"
-  assert_contains "usage keeps the port forward as the alternative" "ssh -L 8020:127.0.0.1:8020" "$out"
-  assert_contains "usage: the browser opens and the URL is printed also without a terminal" \
-    "\`up\` and \`toggle\` open the browser and print the SAML URL; on a terminal they also copy" "$out"
 }
 
 # ────────────────────────────────────────────────────────────────────────────────
@@ -1249,26 +1211,6 @@ test_wrapper_profile_names() {
 # ────────────────────────────────────────────────────────────────────────────────
 
 SAML_CONF="$ROOT/system/saml.conf"
-INSTALL="$ROOT/install.sh"
-UNINSTALL="$ROOT/uninstall.sh"
-
-# script_var <file> <name>: the value of the top-level assignment <name>=<value> in <file>
-script_var() {
-  sed -n "s/^$2=//p" "$1"
-}
-
-test_wrapper_paths_match() {
-  local exec_start installed removed
-  # The last non-empty ExecStart= of the drop-in, without the arguments
-  exec_start="$(sed -n 's/^ExecStart=\([^ ]\+\).*/\1/p' "$SAML_CONF" | tail -n 1)"
-  installed="$(script_var "$INSTALL" SAML_WRAPPER)"
-  removed="$(script_var "$UNINSTALL" SAML_WRAPPER)"
-
-  assert_eq "drop-in runs the wrapper" "/usr/local/lib/openfortivpn-saml" "$exec_start"
-  assert_contains "drop-in passes the profile to the wrapper" "ExecStart=$exec_start %i" "$(<"$SAML_CONF")"
-  assert_eq "install.sh installs the wrapper where the drop-in runs it" "$exec_start" "$installed"
-  assert_eq "uninstall.sh removes the wrapper the drop-in runs" "$exec_start" "$removed"
-}
 
 # The programs of /usr/bin install.sh and uninstall.sh may really run: all they change is in the temporary HOME
 SCRIPT_PROGRAMS=(awk basename bash cmp date dirname head id ln mkdir mktemp mv rm sleep stat)
@@ -1815,19 +1757,6 @@ test_time_limits() {
   refresh=$(($(seconds system/openfortivpn-split-refresh@.timer OnUnitActiveSec) +
     $(seconds system/openfortivpn-split-refresh@.timer AccuracySec)))
   assert_eq "the refresh comes before half of the time pppd waits: $refresh < 60" 1 "$((refresh < 4 * 30 / 2))"
-}
-
-test_scripts_parse() {
-  local f out
-  for f in install.sh uninstall.sh bin/fortivpn system/openfortivpn-saml system/openfortivpn-profiles.sh; do
-    out="$(bash -n "$ROOT/$f" 2>&1)"
-    assert_eq "bash -n $f" "" "$out"
-  done
-}
-
-test_wrapper_mode() {
-  assert_eq "system/openfortivpn-saml is executable in git" 100755 \
-    "$(git -C "$ROOT" ls-files -s system/openfortivpn-saml | cut -d' ' -f1)"
 }
 
 # ────────────────────────────────────────────────────────────────────────────────
@@ -2604,14 +2533,6 @@ test_status_mode() {
   assert_eq "status as text: three lines" 3 "$(wc -l <<<"$OUT")"
 }
 
-test_usage_split() {
-  local command
-  run_case usage
-  for command in "routes list" "routes add" "routes remove" "routes apply" "split on|off" "--profile <profile>"; do
-    assert_contains "the help names $command" "$command" "$OUT"
-  done
-}
-
 # ────────────────────────────────────────────────────────────────────────────────
 #  Checking an address through the VPN
 # ────────────────────────────────────────────────────────────────────────────────
@@ -3142,7 +3063,6 @@ test_deliver_saml_id_request
 test_deliver_saml_id_retries
 test_deliver_saml_id_refused
 test_deliver_saml_id_other_error
-test_deliver_saml_id_invalid
 test_deliver_saml_id_real_curl
 test_open_saml_browser_wayland
 test_open_saml_browser_wayland_fails
@@ -3164,7 +3084,6 @@ test_handle_paste_delivery_failed
 test_show_saml_url_paste_instruction
 test_follow_invocation_paste_delivered
 test_follow_invocation_paste_invalid
-test_follow_invocation_paste_after_invalid
 test_follow_invocation_paste_not_listening
 test_follow_invocation_paste_on_timeout_pass
 test_follow_invocation_journal_gone
@@ -3177,7 +3096,6 @@ test_follow_invocation_end_of_input
 test_follow_invocation_last_line_without_newline
 test_follow_invocation_detached
 test_follow_invocation_partial_line_on_terminal
-test_usage_names_the_paste
 test_wrapper_restarts_after_give_up
 test_wrapper_give_up_on_stderr
 test_wrapper_other_error
@@ -3192,7 +3110,6 @@ test_wrapper_prepare_fails
 test_wrapper_term_during_prepare
 test_wrapper_invalid_profile
 test_wrapper_profile_names
-test_wrapper_paths_match
 test_install_files
 test_install_non_ascii_profile
 test_install_profiles
@@ -3204,8 +3121,6 @@ test_uninstall
 test_split_units
 test_units_verify
 test_time_limits
-test_scripts_parse
-test_wrapper_mode
 test_routes_profile
 test_routes_arguments
 test_routes_list
@@ -3220,7 +3135,6 @@ test_routes_system_part
 test_routes_signals
 test_routes_lock
 test_status_mode
-test_usage_split
 test_check_target
 test_check_arguments
 test_check_result

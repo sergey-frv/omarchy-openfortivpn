@@ -24,15 +24,8 @@ function parseProfiles(raw) {
 }
 
 // The list the panel shows: the CLI's profiles, plus the current one if the
-// list has not caught up with it.
+// list has not caught up with it. Both have passed parseProfiles and
+// parseStatus.
 function displayProfiles(profiles, current) {
-  var result = []
-  var list = Array.isArray(profiles) ? profiles : []
-  for (var i = 0; i < list.length; i++) {
-    var name = Values.validProfile(list[i])
-    if (name !== "" && result.indexOf(name) === -1) result.push(name)
-  }
-  var active = Values.validProfile(current)
-  if (active !== "" && result.indexOf(active) === -1) result.unshift(active)
-  return result
+  return current !== "" && profiles.indexOf(current) === -1 ? [current].concat(profiles) : profiles
 }

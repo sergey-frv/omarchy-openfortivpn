@@ -4,12 +4,12 @@
 .import "Values.js" as Values
 .import "Cli.js" as Cli
 
-var MAX_ROUTES = 1024  // PROFILE_ROUTES_MAX of openfortivpn-profiles.sh
 // A split tunnel list as JSON: the profile file, 64 KiB at most, and for each
-// route 64 addresses (MAX_ADDRESSES of openfortivpn-split) of up to 18
-// characters and 64 characters of keys. Names may share their addresses, so
-// the limit for the routes in the kernel does not bound it.
-var MAX_ROUTES_RAW = 65536 + MAX_ROUTES * (64 * 18 + 64)
+// of its 1024 routes (PROFILE_ROUTES_MAX of openfortivpn-profiles.sh) 64
+// addresses (MAX_ADDRESSES of openfortivpn-split) of up to 18 characters and
+// 64 characters of keys. Names may share their addresses, so the limit for
+// the routes in the kernel does not bound it.
+var MAX_ROUTES_RAW = 65536 + 1024 * (64 * 18 + 64)
 
 // argv that prints the split tunnel list of a profile, see parseRoutes.
 function routesArgv(cli, profile) {
@@ -21,23 +21,21 @@ function routesArgv(cli, profile) {
 //   { ok: true, split, pending, routes: [{ value, addresses }] }
 // split is a boolean; pending is "" (the tunnel follows the list), "apply"
 // (the list is not applied) or "reconnect"; addresses are those the connected
-// tunnel uses for a name. One bad entry rejects the list, { ok: false, error }:
-// a list without it would be wrong.
+// tunnel uses for a name. The CLI builds this JSON from the checked profile
+// file and the addresses applied to the tunnel, so only the shape the panel
+// reads is checked here.
 function parseRoutes(raw) {
   var parsed = Cli.parseObject(raw, MAX_ROUTES_RAW, "list")
   if (parsed.error) return parsed
   var data = parsed.data
-  if (typeof data.split !== "boolean") return { ok: false, error: "list without split" }
-  if (["", "apply", "reconnect"].indexOf(data.pending) === -1) return { ok: false, error: "unknown pending" }
-  if (!Array.isArray(data.routes)) return { ok: false, error: "list without routes" }
-  if (data.routes.length > MAX_ROUTES) return { ok: false, error: "more than " + MAX_ROUTES + " routes" }
+  if (typeof data.split !== "boolean" || !Array.isArray(data.routes)) return { ok: false, error: "list without split or routes" }
   var routes = []
   for (var i = 0; i < data.routes.length; i++) {
     var route = data.routes[i]
-    if (!Cli.isObject(route) || !Values.isRoute(route.value) || !Values.areIpv4(route.addresses)) return { ok: false, error: "invalid route" }
+    if (!Cli.isObject(route) || typeof route.value !== "string" || !Array.isArray(route.addresses)) return { ok: false, error: "invalid route" }
     routes.push({ value: route.value, addresses: route.addresses })
   }
-  return { ok: true, split: data.split, pending: data.pending, routes: routes }
+  return { ok: true, split: data.split, pending: data.pending || "", routes: routes }
 }
 
 // `routes list`: { routes, error, log }. After a failure routes is `last`, the
@@ -67,7 +65,8 @@ function changeArgv(cli, profile, action, value) {
   argv.push("routes", action, "--profile", name)
   if (action === "apply") return argv
   if (action === "add" && typeof value === "string" && value.trim() !== "") return argv.concat(["--", Values.typedTarget(value)])
-  if (action === "remove" && Values.isRoute(value)) return argv.concat(["--", value])
+  // A value of the list, which the CLI checks again
+  if (action === "remove" && typeof value === "string" && value !== "") return argv.concat(["--", value])
   return []
 }
 

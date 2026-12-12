@@ -8,7 +8,6 @@ import "model/Check.js" as Check
 import "model/Labels.js" as Labels
 import "model/Profiles.js" as Profiles
 import "model/Split.js" as Split
-import "model/Values.js" as Values
 
 // OpenFortiVPN bar widget: a shield in the bar and a keyboard panel with the
 // tunnel state and the profiles, and with a screen of each profile's split
@@ -126,11 +125,9 @@ Panel {
   }
 
   function openRoutes(name) {
-    var target = Values.validProfile(name)
-    if (target === "") return
-    vpn.showRoutes(target)
+    vpn.showRoutes(name)
     screenCursor = "split"
-    screenProfile = target
+    screenProfile = name
     panelFlick.contentY = 0
   }
 
@@ -189,10 +186,8 @@ Panel {
   // Clicking the profile that is already up or connecting does nothing; the
   // row's Disconnect button is the way out. A failed profile is retried.
   function chooseProfile(name) {
-    var target = Values.validProfile(name)
-    if (target === "") return
-    if (target === vpn.profile && (viewState === "up" || viewState === "connecting")) return
-    vpn.up(target)
+    if (name === vpn.profile && (viewState === "up" || viewState === "connecting")) return
+    vpn.up(name)
   }
 
   function disconnect() {
@@ -267,12 +262,11 @@ Panel {
     function toggleTunnel() {}
     function openLoginUrl() {}
     function openLog() {}
-    function copyIp() { return false }
+    function copyAddress(value) { return false }
     readonly property bool publicIpLookup: false
     readonly property string publicIp: ""
     readonly property bool publicIpChecked: false
     function refreshPublicIp(force) {}
-    function copyPublicIp() { return false }
     readonly property var routes: null
     readonly property string routesError: ""
     readonly property bool changing: false
@@ -303,11 +297,11 @@ Panel {
   }
 
   function copyIp() {
-    if (vpn.copyIp()) markCopied("vpn")
+    if (vpn.copyAddress(vpn.tunnelIp)) markCopied("vpn")
   }
 
   function copyPublicIp() {
-    if (vpn.copyPublicIp()) markCopied("public")
+    if (vpn.copyAddress(vpn.publicIp)) markCopied("public")
   }
 
   // Wall clock for the uptime in the header, ticking only while it is on screen.
