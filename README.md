@@ -96,9 +96,10 @@ version.
   profile opens its [split tunnel](#in-the-panel). The shield icon is dimmed while the tunnel is down, pulses while
   it connects, and turns red when the connection fails.
 - **Keys in the panel**: the first arrow key shows the selection, `↑` and `↓` move it, and `Enter` connects the selected
-  profile. `→` selects the signpost button of that profile, and `Enter` then opens its split tunnel. `d` disconnects,
-  `r` refreshes, `o` opens the login link, `Shift+L` opens the log, `c` copies the tunnel's address, and `Esc` closes
-  the panel.
+  profile. `→` selects the signpost button of that profile, and `Enter` or `→` again opens its split tunnel. `d`
+  disconnects, `r` refreshes, `o` opens the login link, `Shift+L` opens the log, `c` copies the tunnel's address, and
+  `Esc` closes the panel. Vim keys work too: `j` and `k` move down and up, `l` and `h` right and left, `gg` goes to the
+  first row and `G` to the last.
 - **Public IP**: the widget asks Cloudflare's `https://www.cloudflare.com/cdn-cgi/trace` once when the tunnel
   comes up or switches profile, and again when the panel opens if the last answer is older than a minute. With the
   split tunnel on, the request still goes through the VPN, and the row is called `Public IP through the VPN`:
@@ -327,9 +328,9 @@ when the VPN has to be reconnected, and shows **Apply** when the profile file wa
 
 The address field works only while this profile is connected. Otherwise, add destinations with `fortivpn routes add`.
 
-Keys: `↑` and `↓` move, `Enter` presses the selected control, `/` goes to the address field, `Delete` or `x` removes the
-selected destination, `r` refreshes, and `Esc` goes back to the profiles. In the address field, `Enter` starts the
-check.
+Keys: `↑` and `↓` (or `j` and `k`) move, `gg` and `G` go to the first and the last row, `Enter` presses the selected
+control, `/` goes to the address field, `Delete` or `x` removes the selected destination, `r` refreshes, and `←` (or
+`h`) or `Esc` goes back to the profiles. In the address field, `Enter` starts the check and `Esc` leaves the field.
 
 ### Limits
 

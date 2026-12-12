@@ -97,9 +97,24 @@ Panel {
     cursorActive = true
     if (screenProfile !== "") return moveScreenCursor(dx, dy)
     if (navCount === 0) return
+    // A second → (or l) on the routes button opens the screen, as in a file manager.
+    if (dy === 0 && dx > 0 && routesFocused) return openRoutes(profileItems[cursorIndex - actionItems.length])
     routesFocused = dy === 0 && dx > 0 && cursorIndex >= actionItems.length
     if (dy !== 0) cursorIndex = Math.max(0, Math.min(navCount - 1, cursorIndex + (dy > 0 ? 1 : -1)))
     ensureCursor()
+    scrollCursorIntoView()
+  }
+
+  // gg and G, as in vim: the first and the last row of the list or the screen.
+  property bool gPending: false
+  function jumpCursor(last) {
+    cursorActive = true
+    if (screenProfile !== "") {
+      if (screenItems.length > 0) setScreenCursor(screenItems[last ? screenItems.length - 1 : 0])
+    } else if (navCount > 0) {
+      routesFocused = false
+      cursorIndex = last ? navCount - 1 : 0
+    }
     scrollCursorIntoView()
   }
 
@@ -155,7 +170,8 @@ Panel {
 
   function moveScreenCursor(dx, dy) {
     var index = screenItems.indexOf(screenCursor)
-    // Check and Add stand side by side.
+    // ← (or h) goes back to the profiles, except from Add to Check, which stand side by side.
+    if (dy === 0 && dx < 0 && screenCursor !== "add" && screenCursor !== "check") return closeRoutes()
     if (dy === 0 && screenCursor !== (dx > 0 ? "check" : "add")) return
     index = Math.max(0, Math.min(screenItems.length - 1, index + (dy !== 0 ? dy : dx)))
     if (index < screenItems.length) setScreenCursor(screenItems[index])
@@ -385,15 +401,23 @@ Panel {
       // The address field takes every key itself.
       blocked: screen !== null && screen.field.activeFocus
       onMoveRequested: function(dx, dy) {
+        root.gPending = false
         if (!root.cursorActive) { root.cursorActive = true; return }
         root.moveCursor(dx, dy)
       }
-      onActivateRequested: if (root.cursorActive) root.activateCursor()
-      onCloseRequested: root.screenProfile !== "" ? root.closeRoutes() : root.close()
-      onDeleteRequested: root.removeCursorRoute()
+      onActivateRequested: { root.gPending = false; if (root.cursorActive) root.activateCursor() }
+      onCloseRequested: { root.gPending = false; root.screenProfile !== "" ? root.closeRoutes() : root.close() }
+      onDeleteRequested: { root.gPending = false; root.removeCursorRoute() }
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(t) {
-        if (root.screenProfile !== "") {
+        if (t === "g") {
+          if (root.gPending) root.jumpCursor(false)
+          root.gPending = !root.gPending
+          return
+        }
+        root.gPending = false
+        if (t === "G") root.jumpCursor(true)
+        else if (root.screenProfile !== "") {
           // No other letters here: an address typed past the field would
           // disconnect the VPN.
           if (t === "/" && root.checkable && !vpn.changing) screen.field.forceActiveFocus()
@@ -880,7 +904,8 @@ Panel {
         onTextChanged: vpn.clearCheck()
         onAccepted: root.checkTyped()
         Keys.onPressed: function(event) {
-          if (event.key === Qt.Key_Escape) root.closeRoutes()
+          // Leaves the field, as Esc leaves the insert mode of vim; a second Esc goes back to the profiles.
+          if (event.key === Qt.Key_Escape) root.focusPanel()
           else if (event.key === Qt.Key_Up || event.key === Qt.Key_Down) {
             root.focusPanel()
             root.moveCursor(0, event.key === Qt.Key_Up ? -1 : 1)
