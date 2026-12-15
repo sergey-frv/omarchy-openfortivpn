@@ -1,0 +1,839 @@
+#!/bin/bash
+
+# Split tunnel for openfortivpn@.service: the routes and the DNS settings of ppp0 for the profiles that have a split
+# line in the profile file of the user. Install as /usr/local/lib/openfortivpn-split, root-owned, mode 755: systemd
+# runs it as root.
+#
+#   prepare <profile>    before openfortivpn starts: removes what a dead run has left and prints the mode of this one
+#   up <profile>         when the tunnel is up: applies the profile file for the first time
+#   apply <profile>      applies the profile file to the connected tunnel
+#   refresh <profile>    asks DNS again for the list applied last and repairs the routes, without the profile file
+#   down <profile>       after the tunnel, also after a failed start: removes the routes and the state
+#
+# The mode stays the same until the tunnel is down:
+#   legacy     the profile has no split line: openfortivpn sets the routes, the script only sends all DNS lookups to
+#              the VPN
+#   managed    openfortivpn sets no routes, the script sets them as the split line says
+#
+# split = true     the list of the profile and the DNS servers of the VPN go through ppp0. The VPN resolves only the
+#                  names of the list and their subdomains
+# split = false    everything goes through ppp0, except the connection to the VPN gateway
+#
+# In both, the VPN gateway has a route of its own through the interface that carries the connection to it. A cable that
+# is plugged in while the VPN runs over Wi-Fi takes the default route over, and the connection must not follow it.
+#
+# A change is applied as a whole or not at all: whatever ends the script before the new state is written, a failed
+# command or SIGTERM included, undoes the steps taken so far. Only a SIGKILL leaves them behind.
+#
+# Every route of the script has the protocol number 213. That alone marks a route as its own: it removes or changes
+# no other route.
+#
+# The profile file belongs to the user and the DNS answers come from the VPN, so both are hostile input: a value is
+# used only after check_route of openfortivpn-profiles.sh has accepted it.
+#
+# State of the profile, in /run/openfortivpn-split/<profile>/:
+#   mode       legacy|managed <InvocationID of openfortivpn@<profile>.service>: another ID means that the run is over
+#   gateway    the IPv4 address of the VPN gateway and the local address of the connection to it, written when the
+#              tunnel comes up. From then on the routes belong to this profile
+#   applied    what is applied now, readable for everyone:
+#                split true|false
+#                route <value>              the route lines of the profile, as they are in the profile file
+#                address <name> <address>   the known addresses of a name, the latest ones last
+#
+# One command runs at a time, under a lock on /run/openfortivpn-split/.lock. The lock lives as long as any process has
+# descriptor 9 open, so every program and every longer subshell is started with 9>&-.
+#
+# Messages have the format of openfortivpn's own, `fortivpn` shows the last line with ERROR when a unit fails.
+
+set -euo pipefail
+export LC_ALL=C
+umask 022
+
+# The tests set these variables, the units do not
+RUN_DIR="${OPENFORTIVPN_RUN_DIR:-/run/openfortivpn-split}"
+ETC_DIR="${OPENFORTIVPN_ETC_DIR:-/etc/openfortivpn}"
+PROFILES_LIB="${OPENFORTIVPN_PROFILES_LIB:-/usr/local/lib/openfortivpn-profiles.sh}"
+
+TUNNEL=ppp0
+TUNNEL_HOP="dev $TUNNEL"
+PROTO=213
+# Together they cover everything and win over the default route, which stays as it is
+HALVES=(0.0.0.0/1 128.0.0.0/1)
+
+LOCK_TIMEOUT=15   # seconds
+SOURCE_TIMEOUT=5  # seconds
+DNS_TIMEOUT=10    # seconds for all names together
+MAX_ADDRESSES=64  # per name
+MAX_ROUTES=2048   # twice PROFILE_ROUTES_MAX: room for the DNS servers and for names with several addresses
+
+# The state file mode, see read_mode
+MODE=""
+RUN=""
+STATE_DIR="" # $RUN_DIR/<profile>
+
+# What to apply and what is known about it
+SPLIT=""                # true or false
+LIST=()                 # the route lines
+NAMES=()                # the names in LIST, each once
+declare -A ADDRESSES=() # name -> its addresses, separated by spaces, the latest ones last
+GATEWAY=""              # address of the VPN gateway
+LOCAL=""                # local address of the connection to it
+DNS_SERVERS=()          # IPv4 DNS servers of the tunnel, see route_split
+TUNNEL_IP=""            # address of the tunnel, see resolve_names
+
+# The routing table, see read_routes
+declare -A TABLE=()  # prefix -> its lines in the output of ip
+declare -A OWN=()    # prefix -> next hop of the script's own route
+declare -A WANTED=() # prefixes this run needs
+PHYSICAL_HOP=""      # next hop of the default route outside the tunnel
+PHYSICAL_GATEWAY=""  # its address, empty for a point-to-point link
+
+# Results of functions, valid until the next call
+HOP=""         # set_hop and find_gateway_hop
+FOREIGN=""     # want_route
+LINK_VALUES=() # read_link
+
+# The undo log: commands that take the steps of this run back, the last one first
+UNDO=()
+DNS_CHANGED=""
+SNAPSHOT=""
+FAILURE=""
+
+# message <prefix> <text>: one line on stderr, without the control characters of hostile input
+message() {
+  local text="${2//$'\n'/ }"
+  printf '%-8s%s\n' "$1:" "${text//[[:cntrl:]]/?}" >&2
+}
+
+warn() { message WARN "$1"; }
+
+# fail <reason>: ends the script, on_exit undoes the change
+fail() {
+  FAILURE="$1"
+  message ERROR "$1"
+  exit 1
+}
+
+# ────────────────────────────────────────────────────────────────────────────────
+#  The lock and the runs of the unit
+# ────────────────────────────────────────────────────────────────────────────────
+
+# take_lock: returns 1 when another command still holds the lock after LOCK_TIMEOUT. The file is for root only: whoever
+# can open it can lock it. No profile can be called .lock
+take_lock() {
+  mkdir -p -- "$RUN_DIR" || fail "cannot create $RUN_DIR"
+  umask 077
+  exec 9>"$RUN_DIR/.lock" || fail "cannot open $RUN_DIR/.lock"
+  umask 022
+  flock -w "$LOCK_TIMEOUT" 9
+}
+
+need_lock() {
+  take_lock || fail "another change of the routes is still running"
+}
+
+# read_mode <profile>: sets MODE and RUN from the state, to nothing without one
+read_mode() {
+  MODE="" RUN=""
+  [[ ! -e "$RUN_DIR/$1/mode" ]] || read -r MODE RUN <"$RUN_DIR/$1/mode" || true
+}
+
+# is_running <profile> <ActiveState>...: whether the unit is in one of the states and still in the run that wrote the
+# state of the profile. Sets MODE and RUN
+is_running() {
+  local unit state
+  read_mode "$1"
+  [[ -n "$RUN" ]] || return 1
+  unit="$(systemctl show -p ActiveState -p InvocationID "openfortivpn@$1.service" 9>&-)" ||
+    fail "cannot read the state of openfortivpn@$1.service"
+  [[ $'\n'"$unit"$'\n' == *$'\n'"InvocationID=$RUN"$'\n'* ]] || return 1
+  for state in "${@:2}"; do
+    [[ $'\n'"$unit"$'\n' != *$'\n'"ActiveState=$state"$'\n'* ]] || return 0
+  done
+  return 1
+}
+
+# ────────────────────────────────────────────────────────────────────────────────
+#  Reading: the profile file, the state, the connection to the gateway
+# ────────────────────────────────────────────────────────────────────────────────
+
+# read_profile <profile>: sets PROFILE_SPLIT, PROFILE_ROUTES and the other results of profile_settings from the profile
+# file. A missing file is the same as a file without the profile
+read_profile() {
+  local user group path text status=0 warning
+  local -a source
+  [[ -e "$ETC_DIR/split-source" ]] || fail "$ETC_DIR/split-source is missing: run install.sh of the plugin again"
+  mapfile -t source <"$ETC_DIR/split-source"
+  user="${source[0]:-}" path="${source[1]:-}"
+  [[ ${#source[@]} == 2 && -n "$user" && "$path" == /* ]] ||
+    fail "$ETC_DIR/split-source is invalid: run install.sh of the plugin again"
+
+  # As the user: root would also read what the user may not, through a symlink. Not runuser: it opens a PAM session, a
+  # login of the user in logind and in the journal. One byte more than allowed shows that the file is longer; cut off,
+  # corp.example.com could become the valid name corp.example.co
+  group="$(id -g -- "$user" 2>&1 9>&-)" || fail "cannot read $path: $group"
+  if IFS= read -r -d '' text < <(timeout "$SOURCE_TIMEOUT" setpriv --reuid="$user" --regid="$group" --init-groups \
+    --inh-caps=-all -- head -c "$((PROFILES_SIZE_MAX + 1))" -- "$path" 2>&1 9>&-); then
+    fail "$path holds a NUL byte"
+  fi
+  wait "$!" || status=$?
+  if ((status == 124)); then
+    fail "cannot read $path: no answer in $SOURCE_TIMEOUT s"
+  elif ((status)) && [[ "$text" == "head: "*": No such file or directory"* ]]; then
+    text=""
+  elif ((status)); then
+    fail "cannot read $path: ${text%$'\n'}"
+  elif ((${#text} > PROFILES_SIZE_MAX)); then
+    fail "$path is longer than $((PROFILES_SIZE_MAX / 1024)) KiB"
+  fi
+
+  status=0
+  profile_settings "$1" < <(printf '%s' "$text") || status=1
+  for warning in "${PROFILES_WARNINGS[@]}"; do warn "$path:$warning"; done
+  ((status == 0)) || fail "$path:$PROFILES_ERROR"
+}
+
+# read_state <profile>: sets STATE_DIR, GATEWAY, LOCAL and, as they were applied last, SPLIT, LIST and ADDRESSES:
+# SPLIT is empty when nothing was. Fails when the state is not that of a connected tunnel
+read_state() {
+  local kind value address
+  STATE_DIR="$RUN_DIR/$1"
+  if [[ -e "$STATE_DIR/gateway" ]] && is_running "$1" active; then
+    read -r GATEWAY LOCAL <"$STATE_DIR/gateway" || true
+  fi
+  is_address "$GATEWAY" ||
+    fail "the profile '$1' is not connected, or it connected without a split line: connect it again"
+
+  SPLIT="" LIST=() ADDRESSES=()
+  [[ -e "$STATE_DIR/applied" ]] || return 0
+  while read -r kind value address; do
+    case "$kind" in
+    split) SPLIT="$value" ;;
+    route) LIST+=("$value") ;;
+    address) ADDRESSES[$value]+=" $address" ;;
+    esac
+  done <"$STATE_DIR/applied"
+}
+
+# find_gateway <profile>: sets GATEWAY to the address openfortivpn of the profile is connected to, and LOCAL to the
+# address of this computer in that connection. The name of the gateway may have several addresses, so DNS cannot tell.
+# The process is a child of the unit's main process, the wrapper: any user can start a program that is called
+# openfortivpn
+find_gateway() {
+  local main_pid pid="" sockets state own peer users address
+  main_pid="$(systemctl show -P MainPID "openfortivpn@$1.service" 9>&-)" || main_pid=0
+  ((main_pid == 0)) || pid="$(pgrep -P "$main_pid" -x openfortivpn 9>&-)" || pid=""
+  [[ -n "$pid" ]] || fail "openfortivpn@$1.service is not running"
+  sockets="$(ss -Htnp 9>&-)" || fail "cannot list the TCP connections"
+
+  GATEWAY="" LOCAL=""
+  while read -r state _ _ own peer users; do
+    [[ "$state" == ESTAB && "$users" == *"\"openfortivpn\",pid=$pid,"* ]] || continue
+    # Not the loopback connection of the SAML login on 127.0.0.1:8020
+    address="${peer%:*}"
+    is_address "$address" || continue
+    [[ -z "$GATEWAY" || "$GATEWAY" == "$address" ]] ||
+      fail "openfortivpn of the profile '$1' is connected to several addresses"
+    # "192.0.2.2%wlan0:40000" when the socket is bound to an interface
+    GATEWAY="$address" LOCAL="${own%:*}" LOCAL="${LOCAL%\%*}"
+  done <<<"$sockets"
+  [[ -n "$GATEWAY" ]] || fail "openfortivpn of the profile '$1' has no connection to a VPN gateway"
+}
+
+# is_address <text>: whether it is an IPv4 address outside the reserved ranges
+is_address() {
+  check_route "$1" && [[ "$ROUTE_KIND" == address ]]
+}
+
+# read_routes: sets TABLE, OWN, PHYSICAL_HOP and PHYSICAL_GATEWAY
+read_routes() {
+  local table line type prefix
+  table="$(ip -4 route show 9>&-)" || fail "cannot read the routing table"
+  TABLE=() OWN=() PHYSICAL_HOP="" PHYSICAL_GATEWAY=""
+  while read -r line; do
+    [[ -n "$line" ]] || continue
+    # "blackhole 10.0.0.0/8 …": the type stands before the prefix
+    read -r type prefix _ <<<"$line"
+    [[ "$type" != [0-9]* && "$type" != default ]] || prefix="$type"
+    TABLE[$prefix]+="${TABLE[$prefix]:+$'\n'}$line"
+
+    set_hop "$line"
+    if [[ " $line " == *" proto $PROTO "* ]]; then
+      OWN[$prefix]="$HOP"
+    # The kernel lists the default routes by metric: the first one is in use
+    elif [[ "$prefix" == default && -z "$PHYSICAL_HOP" && -n "$HOP" && "$HOP" != "$TUNNEL_HOP" ]]; then
+      PHYSICAL_HOP="$HOP"
+      [[ "$HOP" != "via "* ]] || read -r _ PHYSICAL_GATEWAY _ <<<"$HOP"
+    fi
+  done <<<"$table"
+}
+
+# set_hop <line of ip route>: sets HOP to its next hop, "via <address> dev <interface>" or "dev <interface>", or to
+# nothing. An address outside the networks of the interface has onlink after it: without it the kernel refuses the route
+set_hop() {
+  local -a words
+  local i via="" dev=""
+  read -ra words <<<"$1"
+  for ((i = 0; i + 1 < ${#words[@]}; i++)); do
+    case "${words[i]}" in
+    via) via="via ${words[i + 1]} " ;;
+    dev) dev="dev ${words[i + 1]}" ;;
+    esac
+  done
+  [[ -z "$via" || " $1 " != *" onlink "* ]] || via+="onlink "
+  HOP="${dev:+$via$dev}"
+}
+
+# read_link <dns|domain|default-route>: sets LINK_VALUES to the setting of the tunnel. resolvectl prints
+# "Link 7 (ppp0): <value> <value>" and breaks the line at 80 characters
+read_link() {
+  local output
+  output="$(resolvectl "$1" "$TUNNEL" 2>&1 9>&-)" || fail "cannot read the DNS settings of $TUNNEL: $output"
+  read -r -d '' -a LINK_VALUES <<<"${output#*):}" || true
+}
+
+# snapshot: prints what the script can change: its own routes and the DNS settings of the tunnel
+snapshot() {
+  ip -4 route show proto "$PROTO" && resolvectl domain "$TUNNEL" && resolvectl default-route "$TUNNEL"
+}
+
+# ────────────────────────────────────────────────────────────────────────────────
+#  Steps that can be undone
+# ────────────────────────────────────────────────────────────────────────────────
+
+# Steps and undo entries are command lines of words without spaces: a function below or a program with its arguments.
+# The undo entry is logged before the step, because a signal may come right after it. Undoing a step that was not
+# taken does no harm: it fails or sets what is set already
+
+# ip_route <add|del|change> <prefix> <next hop>...
+ip_route() { ip -4 route "$@" proto "$PROTO"; }
+
+# link <domain|default-route> [value]...: changes a DNS setting of the tunnel. domain without a value removes all
+# domains. -- because a suffix the gateway sent may start with a dash
+link() {
+  local setting="$1"
+  shift
+  resolvectl -- "$setting" "$TUNNEL" "${@:-}"
+}
+
+# run <command line>: takes one step
+run() {
+  local output
+  local -a words
+  read -ra words <<<"$1"
+  output="$("${words[@]}" 2>&1 9>&-)" || fail "'$1' failed: $output"
+}
+
+# rollback: undoes the steps of the log. on_signal calls it too and does not leave it to on_exit: a signal may come when
+# on_exit has begun but does not ignore signals yet, and bash does not run the EXIT trap twice
+rollback() {
+  local -a words
+  ((${#UNDO[@]})) || return 0
+  while ((${#UNDO[@]})); do
+    read -ra words <<<"${UNDO[-1]}"
+    "${words[@]}" &>/dev/null 9>&- || true
+    unset 'UNDO[-1]'
+  done
+  [[ "$(snapshot 2>/dev/null 9>&- || true)" == "$SNAPSHOT" ]] || message ERROR \
+    "$FAILURE; the previous routes and DNS settings are not fully restored, reconnect the VPN"
+}
+
+on_exit() {
+  local status=$?
+  trap '' TERM INT HUP
+  # set -e ended the script: without a message the unit would fail for no visible reason
+  if ((status)) && [[ -z "$FAILURE" ]]; then
+    FAILURE="unexpected error, code $status"
+    message ERROR "$FAILURE"
+  fi
+  rollback
+}
+
+on_signal() {
+  trap '' TERM INT HUP
+  FAILURE="stopped by a signal"
+  message ERROR "$FAILURE"
+  rollback
+  exit 1
+}
+
+# ────────────────────────────────────────────────────────────────────────────────
+#  Addresses of the names
+# ────────────────────────────────────────────────────────────────────────────────
+
+# query_name <name> <deadline in SECONDS>: asks DNS_SERVERS in turn, from TUNNEL_IP, and prints the name and the IPv4
+# addresses of the first answer that has any. The output of dig also holds aliases and messages.
+# When no server replies, a packet may be lost: the servers are asked again until the deadline, unless the name has
+# addresses from before. An answer without an address is final.
+# The names must not leave through another interface when the tunnel ends meanwhile: dig sends from the address of ppp0,
+# which the kernel refuses without the interface, and a server whose route has gone is not asked.
+# shortcut: a route that moves in the milliseconds between that check and the query is not noticed, as in ask_dns of
+# `fortivpn`; use an option of dig that binds to the interface when it gets one
+query_name() {
+  local server left answer status silent
+  while ((SECONDS < $2)); do
+    silent=1
+    for server in "${DNS_SERVERS[@]}"; do
+      left=$(($2 - SECONDS)) status=0
+      ((left > 0)) || return 0 # no time to ask again
+      # No use to ask again: the route comes back with the next refresh
+      [[ "$(ip -4 route get "$server" from "$TUNNEL_IP" 2>/dev/null)" == *" dev $TUNNEL "* ]] || {
+        silent=""
+        continue
+      }
+      answer="$(
+        timeout "$left" dig -r -b "$TUNNEL_IP" "@$server" +short +time=2 +tries=1 -q "$1" -t A 2>/dev/null |
+          grep -m "$MAX_ADDRESSES" -Ex '[0-9]{1,3}(\.[0-9]{1,3}){3}'
+        exit "${PIPESTATUS[0]}"
+      )" || status=$?
+      if [[ -n "$answer" ]]; then
+        printf '%s\n' "$1 ${answer//$'\n'/ }"
+        return 0
+      fi
+      # 9: no reply
+      ((status == 9)) || silent=""
+    done
+    [[ -n "$silent" && -z "${ADDRESSES[$1]:-}" ]] || return 0
+    # A server that refuses the packets fails at once
+    sleep 0.5
+  done
+}
+
+# resolve_names: asks the DNS servers for all NAMES and updates ADDRESSES. One process per name, so a silent name delays
+# only itself. Each answer is one line shorter than PIPE_BUF, so the lines of the processes do not mix.
+# shortcut: a list of hundreds of names starts as many dig at once; ask them in batches when such lists appear
+resolve_names() {
+  local deadline=$((SECONDS + DNS_TIMEOUT)) name addresses fd output
+  local -a answer
+  local -A answers=()
+  ((${#NAMES[@]})) || return 0
+  output="$(ip -4 -o addr show dev "$TUNNEL" 2>&1 9>&-)" || fail "cannot read the address of $TUNNEL: $output"
+  # "7: ppp0    inet 10.0.0.1 peer …"
+  read -r _ _ _ TUNNEL_IP _ <<<"$output"
+  TUNNEL_IP="${TUNNEL_IP%/*}"
+  [[ -n "$TUNNEL_IP" ]] || fail "$TUNNEL has no IPv4 address"
+  exec {fd}< <(
+    exec 9>&-
+    for name in "${NAMES[@]}"; do query_name "$name" "$deadline" & done
+    wait
+  )
+  while read -r name addresses; do answers[$name]="$addresses"; done <&"$fd"
+  exec {fd}<&-
+  for name in "${NAMES[@]}"; do
+    read -ra answer <<<"${answers[$name]:-}"
+    update_addresses "$name" "${answer[@]}"
+  done
+}
+
+# update_addresses <name> [address]...: adds the answer to the known addresses of the name. They add up: connections
+# to an address that left DNS go on. The addresses of the answer move to the end, the oldest are dropped. The other
+# half of MAX_ROUTES is for the latest answers: the list and the old addresses, one per name at least, get one half
+update_addresses() {
+  local name="$1" address limit=$(((MAX_ROUTES / 2 - ${#LIST[@]}) / ${#NAMES[@]} + 1))
+  local -a known fresh=() merged=()
+  local -A seen=()
+  for address in "${@:2}"; do
+    [[ -z "${seen[$address]:-}" ]] || continue
+    seen[$address]=1
+    if is_usable "$address"; then
+      fresh+=("$address")
+    else
+      warn "the address $address of $name does not go through the VPN: it is reserved or belongs to the VPN gateway or\
+ your router"
+    fi
+  done
+  read -ra known <<<"${ADDRESSES[$name]:-}"
+  for address in "${known[@]}"; do
+    [[ -n "${seen[$address]:-}" ]] || ! is_usable "$address" || merged+=("$address")
+  done
+  # Without an answer these are the current ones
+  ((${#fresh[@]} == 0 || ${#merged[@]} <= limit)) || merged=("${merged[@]: -limit}")
+  merged+=("${fresh[@]}")
+  ((${#merged[@]} <= MAX_ADDRESSES)) || merged=("${merged[@]: -MAX_ADDRESSES}")
+  ((${#merged[@]})) || warn "$name has no address: only DNS lookups for it and its subdomains use the VPN"
+  ADDRESSES[$name]="${merged[*]}"
+}
+
+# is_usable <address>: whether an address from DNS may go through the tunnel
+is_usable() {
+  is_address "$1" && [[ "$1" != "$GATEWAY" && "$1" != "$PHYSICAL_GATEWAY" ]]
+}
+
+# ────────────────────────────────────────────────────────────────────────────────
+#  Applying
+# ────────────────────────────────────────────────────────────────────────────────
+
+# want_route <prefix> <next hop>: adds the route or changes the own one. Never `ip route replace`: it would take the
+# place of a route of another program. Returns 1 and sets FOREIGN when another program has a route for the prefix with
+# another next hop; one with the same next hop is used as it is
+want_route() {
+  [[ -z "${WANTED[$1]:-}" ]] || return 0
+  ((${#WANTED[@]} < MAX_ROUTES)) || fail "the list needs more than $MAX_ROUTES routes"
+
+  if [[ -n "${OWN[$1]:-}" ]]; then
+    if [[ "${OWN[$1]}" != "$2" ]]; then
+      UNDO+=("ip_route change $1 ${OWN[$1]}")
+      run "ip_route change $1 $2"
+    fi
+  elif [[ -n "${TABLE[$1]:-}" ]]; then
+    # The kernel lists the routes of a prefix by metric: the first one is in use
+    FOREIGN="${TABLE[$1]%%$'\n'*}"
+    set_hop "$FOREIGN"
+    [[ "$HOP" == "$2" ]] || return 1
+  else
+    UNDO+=("ip_route del $1 $2")
+    run "ip_route add $1 $2"
+  fi
+  WANTED[$1]=1
+}
+
+# need_route <prefix> <next hop>: want_route for a route the list cannot do without
+need_route() {
+  want_route "$1" "$2" || fail "$1 already has another route: $FOREIGN"
+}
+
+# find_gateway_hop: sets HOP to the next hop of the packets to the VPN gateway outside the tunnel, the first there is of
+#   here_hop     the longest prefix on the interface with the local address of the connection: another network would not
+#                bring the answers back
+#   own_hop      the own route on that interface
+#   other_hop    the longest prefix of all others, without an own route
+# Returns 1 when that interface has no route or no carrier (linkdown): the connection is interrupted or dead. HOP is
+# then other_hop or empty
+find_gateway_hop() {
+  local addresses routes line prefix length device own_device devices=" " here own
+  local here_hop="" here_length=-1 own_hop="" other_hop="" other_length=-1
+  addresses="$(ip -4 -o addr show to "$LOCAL" 2>&1 9>&-)" || fail "cannot find the interface of $LOCAL: $addresses"
+  # "3: wlan0    inet 192.0.2.2/24 …"
+  while read -r _ device _; do devices+="$device "; done <<<"$addresses"
+  # Two networks may have given the same address: the connection stays where it is
+  own_device="${OWN[$GATEWAY]:-}" own_device="${own_device##* }"
+  [[ -z "$own_device" || "$devices" != *" $own_device "* ]] || devices=" $own_device "
+
+  routes="$(ip -4 route show match "$GATEWAY" 9>&-)" || fail "cannot read the routes to $GATEWAY"
+  while read -r line; do
+    prefix="${line%% *}" length=32 here="" own=""
+    # Not the lines "nexthop via …" of a route with several next hops
+    [[ "$prefix" == default || "$prefix" == [0-9]* ]] || continue
+    set_hop "$line"
+    [[ -n "$HOP" && "$HOP" != *"$TUNNEL_HOP" ]] || continue
+    [[ "$prefix" != */* ]] || length="${prefix#*/}"
+    [[ "$prefix" != default ]] || length=0
+    [[ "$devices" != *" ${HOP##* } "* || " $line " == *" linkdown "* ]] || here=1
+    [[ " $line " != *" proto $PROTO "* ]] || own=1
+
+    # Of the routes of one prefix the kernel lists the one in use first
+    if [[ -n "$here" && -n "$own" ]]; then
+      own_hop="${own_hop:-$HOP}"
+    elif [[ -n "$here" ]] && ((length > here_length)); then
+      here_hop="$HOP" here_length="$length"
+    elif [[ -z "$here$own" ]] && ((length > other_length)); then
+      other_hop="$HOP" other_length="$length"
+    fi
+  done <<<"$routes"
+  HOP="${here_hop:-${own_hop:-$other_hop}}"
+  [[ -n "$here_hop$own_hop" ]]
+}
+
+# fail_covered <address>
+fail_covered() {
+  local reason="a route of the list or of another program leads there, remove that route"
+  [[ "$SPLIT" == true ]] || reason="another program has a route for it there, remove that route"
+  fail "$1 would be reached through $TUNNEL: $reason"
+}
+
+# check_subnet <subnet of the list>: fails when the own route to the VPN gateway is inside: it may disappear together
+# with its interface, and check_gateway does not see behind it. Only warns about routes of other programs inside, which
+# win as the longer prefixes: a Docker network in a large subnet must not keep the VPN from connecting
+check_subnet() {
+  local routes line bypass=""
+  routes="$(ip -4 route show root "$1" 9>&-)" || fail "cannot read the routes inside $1"
+  while read -r line; do
+    if [[ " $line " == *" proto $PROTO "* ]]; then
+      [[ "$line" != "$GATEWAY "* ]] || fail_covered "$GATEWAY"
+      continue
+    fi
+    [[ -n "$line" && "$line" != "$1 "* && "$line" != "nexthop "* ]] || continue
+    set_hop "$line"
+    [[ "$HOP" == *"$TUNNEL_HOP" ]] || bypass+=", ${line%% proto *}"
+  done <<<"$routes"
+  [[ -z "$bypass" ]] || warn "a part of $1 has another route and bypasses the VPN: ${bypass#, }"
+}
+
+# check_gateway <address>: fails when the address is reached through the tunnel
+check_gateway() {
+  local route
+  route="$(ip -4 route get "$1" 2>&1 9>&-)" || fail "cannot find the route to $1: $route"
+  set_hop "${route%%$'\n'*}"
+  [[ "$HOP" != *"$TUNNEL_HOP" ]] || fail_covered "$1"
+}
+
+# route_split: the routes of split = true. The DNS servers come first: a query to them must not leave through the
+# physical interface
+route_split() {
+  local value name address
+  local -a used
+  DNS_SERVERS=()
+  read_link dns
+  for value in "${LINK_VALUES[@]}"; do
+    [[ "$value" != "$PHYSICAL_GATEWAY" ]] || fail "the DNS server $value of the VPN has the address of your router: the\
+ split tunnel does not work in this network, turn it off"
+    ! is_address "$value" || DNS_SERVERS+=("$value")
+  done
+  ((${#NAMES[@]} == 0 || ${#DNS_SERVERS[@]})) ||
+    fail "$TUNNEL has no IPv4 DNS server: the names of the list cannot be resolved"
+
+  # At once: until then the lookups of all other names may go to the VPN, and asking for the list takes seconds.
+  # Not so after a full tunnel: its ~. stays as long as the halves do, so lookups and traffic leave the VPN together
+  set_link default-route no
+  # Without the interface of the connection no route: the gateway is reached like any other address then
+  if find_gateway_hop; then want_route "$GATEWAY" "$HOP" || true; fi
+  for value in "${DNS_SERVERS[@]}"; do need_route "$value" "$TUNNEL_HOP"; done
+  resolve_names
+
+  for value in "${LIST[@]}"; do
+    check_route "$value"
+    value="${value%/32}"
+    [[ "$value" != "$GATEWAY" ]] || fail_covered "$GATEWAY"
+    [[ "$ROUTE_KIND" != name && -z "${WANTED[$value]:-}" ]] || continue
+    need_route "$value" "$TUNNEL_HOP"
+    [[ "$value" != */* ]] || check_subnet "$value"
+  done
+  for name in "${NAMES[@]}"; do
+    used=()
+    for address in ${ADDRESSES[$name]}; do
+      if want_route "$address" "$TUNNEL_HOP"; then
+        used+=("$address")
+      else
+        warn "$address of $name already has another route: $FOREIGN"
+      fi
+    done
+    ADDRESSES[$name]="${used[*]}"
+  done
+}
+
+# route_full: the routes of split = false. The route to the VPN gateway comes first: without it the halves would send
+# the packets of the tunnel into the tunnel
+route_full() {
+  local half
+  # Also without the interface of the connection: the halves must not cover the gateway
+  find_gateway_hop || true
+  [[ -n "$HOP" ]] || fail "no route to the VPN gateway outside $TUNNEL"
+  # Another program may have a route to it, also through another interface: check_gateway decides
+  want_route "$GATEWAY" "$HOP" || true
+  check_gateway "$GATEWAY"
+  # With onlink the default router may have no route but the default one, and the halves would send the packets to it
+  # into the tunnel
+  [[ "$PHYSICAL_HOP" != *" onlink "* ]] || need_route "$PHYSICAL_GATEWAY" "dev ${PHYSICAL_HOP##* }"
+  for half in "${HALVES[@]}"; do need_route "$half" "$TUNNEL_HOP"; done
+}
+
+# set_link <domain|default-route> [value]...: link, unless the setting has these values already
+set_link() {
+  read_link "$1"
+  [[ "${LINK_VALUES[*]}" != "${*:2}" ]] || return 0
+  # The entry is there before the first change, so undoing flushes the cache last
+  [[ -n "$DNS_CHANGED" ]] || UNDO+=("resolvectl flush-caches")
+  DNS_CHANGED=1
+  UNDO+=("link $1 ${LINK_VALUES[*]}")
+  run "link $*"
+}
+
+# set_dns: the domains and the default-route setting of the tunnel. ~corp.example.com also covers the subdomains. The
+# cache is flushed only after a change: refresh runs every 45 s
+set_dns() {
+  local default_route=yes
+  local -a domains=("~.")
+  if [[ "$SPLIT" == true ]]; then
+    default_route=no
+    domains=("${NAMES[@]/#/\~}")
+  fi
+  # While nobody has set default-route, it follows from the domains: it is read before they change and set after that
+  set_link default-route "$default_route"
+  set_link domain "${domains[@]}"
+  if [[ -n "$DNS_CHANGED" ]]; then
+    run "link default-route $default_route"
+    run "resolvectl flush-caches"
+  fi
+}
+
+# remove_routes: the own routes this run does not need. The halves go before the route to the VPN gateway
+remove_routes() {
+  local prefix
+  for prefix in "${HALVES[@]}" "${!OWN[@]}"; do
+    [[ -n "${OWN[$prefix]:-}" && -z "${WANTED[$prefix]:-}" ]] || continue
+    UNDO+=("ip_route add $prefix ${OWN[$prefix]}")
+    run "ip_route del $prefix ${OWN[$prefix]}"
+    OWN[$prefix]=""
+  done
+}
+
+# write_applied: the state file, replaced with one rename
+write_applied() {
+  local text="split $SPLIT"$'\n' value name address
+  for value in "${LIST[@]}"; do text+="route $value"$'\n'; done
+  for name in "${NAMES[@]}"; do
+    for address in ${ADDRESSES[$name]:-}; do text+="address $name $address"$'\n'; done
+  done
+  { printf '%s' "$text" >"$STATE_DIR/applied.new" && mv -fT -- "$STATE_DIR/applied.new" "$STATE_DIR/applied" 9>&-; } ||
+    fail "cannot write $STATE_DIR/applied"
+}
+
+# apply_list: applies SPLIT and LIST to the tunnel. ADDRESSES holds the addresses known so far, also those of names
+# that are no longer in the list
+apply_list() {
+  local value
+  local -A seen=()
+  NAMES=() WANTED=()
+  for value in "${LIST[@]}"; do
+    check_route "$value"
+    if [[ "$ROUTE_KIND" == name && -z "${seen[$value]:-}" ]]; then
+      seen[$value]=1
+      NAMES+=("$value")
+    fi
+  done
+
+  read_routes
+  SNAPSHOT="$(snapshot 9>&-)" || fail "cannot read the routes and the DNS settings of $TUNNEL"
+
+  if [[ "$SPLIT" == true ]]; then route_split; else route_full; fi
+  set_dns
+  remove_routes
+  check_gateway "$GATEWAY"
+  [[ -z "$PHYSICAL_GATEWAY" ]] || check_gateway "$PHYSICAL_GATEWAY"
+
+  # From here on a signal no longer undoes the change: the state and the routes must agree
+  trap '' TERM INT HUP
+  write_applied
+  UNDO=()
+}
+
+# ────────────────────────────────────────────────────────────────────────────────
+#  Commands
+# ────────────────────────────────────────────────────────────────────────────────
+
+# clean_up <profile>: removes the state of the profile and of every run that is over, then the own routes, unless the
+# tunnel of another profile uses them
+clean_up() {
+  local dir other owner=""
+  rm -rf -- "${RUN_DIR:?}/$1" 9>&-
+  for dir in "$RUN_DIR"/*/; do
+    [[ -d "$dir" ]] || continue
+    other="${dir%/}" other="${other##*/}"
+    if ! is_running "$other" activating active; then
+      rm -rf -- "$dir" 9>&-
+    elif [[ -e "$dir/gateway" ]]; then
+      owner="$other"
+    fi
+  done
+  [[ -z "$owner" ]] || return 0
+
+  # In any order: there is no tunnel any more. A route may also disappear together with ppp0: what counts is that none
+  # is left
+  ip -4 route flush proto "$PROTO" &>/dev/null 9>&- || true
+  read_routes
+  ((${#OWN[@]} == 0)) || fail "cannot remove the routes ${!OWN[*]}"
+}
+
+# prepare: an invalid split or route line or an unreadable profile file stops the start.
+# So does a second VPN, when one of the two is managed: only the first is on ppp0, and each `up` changes ppp0. `fortivpn
+# up` stops the other one first, but two of them at once or systemctl may start both. Every start comes here under the
+# lock, so one of them sees the state of the other
+cmd_prepare() {
+  local mode=legacy dir
+  need_lock
+  clean_up "$1"
+  read_profile "$1"
+  [[ -z "$PROFILE_SPLIT" ]] || mode=managed
+  [[ "$mode" == legacy || -n "${INVOCATION_ID:-}" ]] || fail "INVOCATION_ID is not set: only systemd may start the VPN"
+  # What clean_up has left is running
+  for dir in "$RUN_DIR"/*/; do
+    [[ -d "$dir" ]] || continue
+    dir="${dir%/}" dir="${dir##*/}"
+    read_mode "$dir"
+    [[ "$mode $MODE" == "legacy legacy" ]] || fail \
+      "the VPN of the profile '$dir' is running, disconnect it first: the split tunnel works with one VPN at a time"
+  done
+  mkdir -- "$RUN_DIR/$1" 9>&-
+  printf '%s\n' "$mode ${INVOCATION_ID:-}" >"$RUN_DIR/$1/mode"
+  printf '%s\n' "$mode"
+}
+
+# use_profile: what the profile file asks for. Without split = true, also when the split line or the whole profile is
+# gone, the tunnel is a full one
+use_profile() {
+  read_profile "$1"
+  SPLIT=false
+  [[ "$PROFILE_SPLIT" != true ]] || SPLIT=true
+  LIST=("${PROFILE_ROUTES[@]}")
+}
+
+cmd_up() {
+  read_mode "$1"
+  # Also without a state: the tunnel was started before this version of the plugin was installed. No lock and no check
+  # that could fail: the command line of the drop-in before split tunnels
+  if [[ "$MODE" != managed ]]; then
+    resolvectl domain "$TUNNEL" "~." || true
+    return 0
+  fi
+
+  need_lock
+  [[ "$RUN" == "${INVOCATION_ID:-}" ]] || fail "the state of the profile '$1' belongs to another run"
+  STATE_DIR="$RUN_DIR/$1"
+  # Strict filtering, 1, would drop the answers to a program that is bound to ppp0 and talks to an address whose route
+  # is direct: `fortivpn check`
+  run "sysctl -qw net.ipv4.conf.$TUNNEL.rp_filter=2"
+  find_gateway "$1"
+  printf '%s\n' "$GATEWAY $LOCAL" >"$STATE_DIR/gateway"
+  # After gateway: `fortivpn` takes that file for the sign that a change of the list from now on has to be applied
+  use_profile "$1"
+  apply_list
+}
+
+cmd_apply() {
+  need_lock
+  read_state "$1"
+  use_profile "$1"
+  apply_list
+}
+
+cmd_refresh() {
+  read_mode "$1"
+  [[ "$MODE" != legacy ]] || return 0
+  need_lock
+  read_state "$1"
+  [[ -n "$SPLIT" ]] || fail "nothing is applied to the tunnel of the profile '$1'"
+  apply_list
+}
+
+cmd_down() {
+  # systemd sends SIGTERM when the stop takes too long: it ends the wait for the lock, not the cleaning
+  trap : TERM INT HUP
+  read_mode "$1"
+  # As before split tunnels, nothing here may fail or wait
+  if [[ "$MODE" == legacy ]]; then
+    rm -rf -- "${RUN_DIR:?}/$1"
+    return 0
+  fi
+  take_lock || warn "another change of the routes is still running: cleaning up without waiting for it"
+  # A failed change or refresh is no news once the VPN is down, and users may not reset these units
+  systemctl reset-failed "openfortivpn-split@$1.service" "openfortivpn-split-refresh@$1.service" &>/dev/null 9>&- ||
+    true
+  clean_up "$1"
+}
+
+main() {
+  [[ $# == 2 && "$1" =~ ^(prepare|up|apply|refresh|down)$ ]] ||
+    fail "usage: openfortivpn-split prepare|up|apply|refresh|down <profile>"
+  [[ "$2" =~ ^[A-Za-z0-9_-]+$ ]] || fail "invalid profile '$2'"
+  trap on_exit EXIT
+  trap on_signal TERM INT HUP
+  "cmd_$1" "$2"
+}
+
+# shellcheck source=system/openfortivpn-profiles.sh
+source "$PROFILES_LIB" || fail "cannot read $PROFILES_LIB"
+
+# Sourced by the tests: functions only, no command
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
+
+main "$@"

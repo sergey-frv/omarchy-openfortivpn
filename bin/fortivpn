@@ -5,10 +5,18 @@
 # the wrapper /usr/local/lib/openfortivpn-saml, which restarts the SAML listener until the unit's start timeout.
 # On a terminal `up` also takes a pasted SAML redirect and hands its id to openfortivpn on 127.0.0.1:8020.
 # The polkit rule 50-openfortivpn.rules lets wheel start and stop the instances without a password.
+#
+# `routes` and `split` change the split tunnel list of a profile in ~/.config/openfortivpn-profiles.conf. For a tunnel
+# that is up, openfortivpn-split@<profile>.service then applies the file as root; when that fails, the change of the
+# file is undone.
+#
+# `check` asks the DNS servers of the VPN for a name and connects to it through ppp0, whatever the routes are. It
+# changes nothing.
 
 set -euo pipefail
 
 PROFILE_DIR="/etc/openfortivpn"
+TUNNEL=ppp0    # every profile creates it
 SAML_PORT=8020 # default port of openfortivpn --saml-login
 # ASCII letters and digits, listed one by one: in a UTF-8 locale the ranges A-Z, a-z and 0-9 of a bash regex also
 # match letters and digits such as é or ², whatever LANG the terminal has
@@ -16,10 +24,18 @@ ASCII_ALNUM='0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'
 PROFILE_RE="^[${ASCII_ALNUM}_-]+\$"
 # The profile of the last `up`, for `up --last` and `toggle`
 LAST_PROFILE_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/fortivpn/last-profile"
+PROFILES_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/openfortivpn-profiles.conf"
+# Held by every command that changes or applies the profile file, from before the change until it is applied or undone
+PROFILES_LOCK="${XDG_STATE_HOME:-$HOME/.local/state}/fortivpn/profiles.lock"
+PROFILES_LOCK_TIMEOUT=60 # seconds, more than one change takes: TimeoutStartSec=45s of openfortivpn-split@.service
+# The state of the split tunnel, see openfortivpn-split
+SPLIT_RUN_DIR="/run/openfortivpn-split"
+CHECK_ADDRESSES=4 # of a name are tried by `check`, one after another
+LIB_DIR="/usr/local/lib"
+UNIT_DIR="/etc/systemd/system"
 SAML_URL_RE="Authenticate at '(https?://[^']+)'"
 # The characters openfortivpn accepts in a SAML id: ASCII alphanumerics and '-'
 SAML_ID_CHARS="[${ASCII_ALNUM}-]"
-SAML_ID_RE="^${SAML_ID_CHARS}+\$"
 # The redirect that ends the SAML login, as pasted: [http://](127.0.0.1|localhost):8020/?id=<id>[&…]
 SAML_REDIRECT_RE='^[[:space:]]*(http://)?(127\.0\.0\.1|localhost):'"$SAML_PORT"'/\?id=('"$SAML_ID_CHARS"'+)(&[^[:space:]]*)?[[:space:]]*$'
 # openfortivpn reads the request with one read() of at most 1023 bytes and needs the delimiter after the id in it:
@@ -52,6 +68,9 @@ styled() {
 
 info() { styled 39 "$*"; }
 success() { styled 82 "$*"; }
+
+# The shell plugin tells warnings from errors by the prefix
+warn() { printf 'Warning: %s\n' "$*" >&2; }
 
 error() {
   if [[ -t 2 ]] && has_gum; then
@@ -139,17 +158,23 @@ saml_url_in() {
 # Why the invocation failed: the start timeout, else the last ERROR line of openfortivpn, else its last line,
 # else the unit result
 failure_message() {
-  local unit="$1" invocation="$2" journal message result
+  local unit="$1" invocation="$2" result
   result="$(unit_property "$unit" Result)"
   if [[ "$result" == "timeout" ]]; then
     printf 'Timed out waiting for the SAML login and the tunnel\n'
     return
   fi
 
-  journal="$(invocation_journal "$invocation")"
+  last_message "$invocation" "$result"
+}
+
+# last_message <invocation> <unit result>: the last ERROR line of the invocation, else its last line, else the result
+last_message() {
+  local journal message
+  journal="$(invocation_journal "$1")"
   message="$(grep '^ERROR:' <<<"$journal" | tail -n 1 || true)"
   [[ -n "$message" ]] || message="$(tail -n 1 <<<"$journal")"
-  [[ -n "$message" ]] || message="Unit result: $result"
+  [[ -n "$message" ]] || message="Unit result: $2"
   printf '%s\n' "$message"
 }
 
@@ -245,15 +270,12 @@ saml_redirect_id() {
 # The URL goes to curl as config on stdin: the id is a bearer token for the gateway, so it stays off the
 # command line and away from any proxy. A refused connection is retried every 0.5 s for about 5 s.
 # openfortivpn answers every request it reads with 200 OK, also one it rejects, so the answer tells only that the
-# request reached the listener; saml_redirect_id lets through only ids openfortivpn accepts.
+# request reached the listener. Takes only an id saml_redirect_id has returned: it lets through only ids openfortivpn
+# accepts, and they cannot break out of the quotes of the config.
 # Returns 0 when the request reached the listener, 1 when the connection is still refused after the retries,
-# 2 for an invalid id or any other failure, with the reason printed: the request may have reached openfortivpn
+# 2 for any other failure, with the reason printed: the request may have reached openfortivpn
 deliver_saml_id() {
   local id="$1" err rc try tries=10
-  if [[ ! "$id" =~ $SAML_ID_RE ]] || ((${#id} > SAML_ID_MAX)); then
-    printf 'Could not hand the redirect to openfortivpn: invalid id\n' >&2
-    return 2
-  fi
 
   for ((try = 1; ; try++)); do
     rc=0
@@ -496,9 +518,9 @@ cmd_toggle() {
   fi
 }
 
-# IPv4 address of the tunnel interface; every profile creates ppp0
+# IPv4 address of the tunnel interface
 tunnel_ip() {
-  ip -j -4 addr show dev ppp0 2>/dev/null | jq -r '.[0].addr_info[0].local // empty' 2>/dev/null || true
+  ip -j -4 addr show dev "$TUNNEL" 2>/dev/null | jq -r '.[0].addr_info[0].local // empty' 2>/dev/null || true
 }
 
 # Unix time the unit became active, which is when openfortivpn reported the tunnel up (Type=notify)
@@ -510,7 +532,7 @@ active_since() {
 }
 
 cmd_status() {
-  local current unit="" state="down" profile="" url="" message="" invocation ip="" since=""
+  local current unit="" state="down" profile="" url="" message="" invocation ip="" since="" mode=""
 
   current="$(current_instance)"
   if [[ -n "$current" ]]; then
@@ -526,6 +548,11 @@ cmd_status() {
       state="up"
       ip="$(tunnel_ip)"
       since="$(active_since "$unit")"
+      mode="full"
+      if [[ "$(run_mode "$profile" "$invocation")" == managed ]] && read_applied "$profile" &&
+        [[ "$APPLIED_SPLIT" == true ]]; then
+        mode="split"
+      fi
       ;;
     failed) message="$(failure_message "$unit" "$invocation")" ;;
     esac
@@ -533,10 +560,11 @@ cmd_status() {
 
   if [[ "${1:-}" == "--json" ]]; then
     jq -nc --arg profile "$profile" --arg state "$state" --arg url "$url" --arg message "$message" \
-      --arg ip "$ip" --arg since "$since" '
+      --arg ip "$ip" --arg since "$since" --arg mode "$mode" '
       def nullable: if . == "" then null else . end;
       {profile: ($profile | nullable), state: $state, url: ($url | nullable), message: ($message | nullable),
-       ip: ($ip | nullable), since: (if $since == "" then null else ($since | tonumber) end)}'
+       ip: ($ip | nullable), since: (if $since == "" then null else ($since | tonumber) end),
+       mode: ($mode | nullable)}'
     return 0
   fi
 
@@ -582,6 +610,643 @@ cmd_log() {
   fi
 }
 
+# ────────────────────────────────────────────────────────────────────────────────
+#  Split tunnel list
+# ────────────────────────────────────────────────────────────────────────────────
+
+# `routes` and `split` exit with 0 or 1. With 1, stderr holds one line with the reason; with 0, it holds only warnings:
+# about lines of the profile file and about names the tunnel could not fully take.
+
+# Sets PLUGIN_DIR and reads the parser and editor of the profile file. Only these commands need them
+load_profiles_lib() {
+  PLUGIN_DIR="$(realpath -- "${BASH_SOURCE[0]}")"
+  PLUGIN_DIR="${PLUGIN_DIR%/bin/*}"
+  # shellcheck source=system/openfortivpn-profiles.sh
+  source "$PLUGIN_DIR/system/openfortivpn-profiles.sh"
+}
+
+# parse_args [--json] -- <argument>...: sets OPT_PROFILE, OPT_JSON and ARGS, the other arguments. Everything after a
+# -- in the arguments is a value. OPT_PROFILE stays unset without --profile: an empty name is a mistake of the caller,
+# not a wish for the default profile. --json is an option only where it is given first
+parse_args() {
+  local json=""
+  if [[ "${1:-}" == --json ]]; then
+    json=1
+    shift
+  fi
+  shift
+  unset OPT_PROFILE
+  OPT_JSON="" ARGS=()
+  while (($#)); do
+    case "$1" in
+    --profile)
+      (($# > 1)) || error "--profile needs a profile"
+      OPT_PROFILE="$2"
+      shift
+      ;;
+    --)
+      ARGS+=("${@:2}")
+      return
+      ;;
+    --json)
+      [[ -n "$json" ]] || error "Unknown option '$1'"
+      OPT_JSON=1
+      ;;
+    -*) error "Unknown option '$1'" ;;
+    *) ARGS+=("$1") ;;
+    esac
+    shift
+  done
+}
+
+# Sets PROFILE: the one of --profile, else the connected or connecting one, else as `up` without a profile
+select_profile() {
+  local unit state
+  if [[ -n "${OPT_PROFILE+set}" ]]; then
+    PROFILE="$OPT_PROFILE"
+  else
+    read -r unit state <<<"$(current_instance)"
+    if [[ "$state" == active || "$state" == activating ]]; then
+      PROFILE="$(profile_of "$unit")"
+    else
+      PROFILE="$(choose_profile)" || exit 1
+    fi
+  fi
+  require_profile "$PROFILE"
+}
+
+# run_mode <profile> <invocation>: prints legacy or managed, the mode openfortivpn-split has fixed for this run of
+# the VPN unit; nothing when it has not done so
+run_mode() {
+  local mode="" run=""
+  { read -r mode run <"$SPLIT_RUN_DIR/$1/mode"; } 2>/dev/null || true
+  [[ -z "$run" || "$run" != "$2" ]] || printf '%s\n' "$mode"
+}
+
+# read_tunnel <profile>: sets TUNNEL_MODE to what a change of the profile file means for the profile
+#   ""         it is not connected, the file is read when it connects
+#   legacy     the tunnel came up without a split line and stays as it is until a reconnect
+#   managed    the file can be applied to the tunnel
+read_tunnel() {
+  local unit state mode
+  unit="$(unit_of "$1")"
+  state="$(unit_property "$unit" ActiveState)"
+  mode="$(run_mode "$1" "$(unit_property "$unit" InvocationID)")"
+  TUNNEL_MODE=""
+  case "$state" in
+  active) TUNNEL_MODE="${mode:-legacy}" ;;
+  activating)
+    # The mode is fixed before the login, the list is read after it. The file gateway is written right before that: from
+    # then on a change may come too late and has to be applied. The unit that does it waits until the tunnel is up
+    if [[ "$mode" == legacy || -e "$SPLIT_RUN_DIR/$1/gateway" ]]; then TUNNEL_MODE="$mode"; fi
+    ;;
+  esac
+}
+
+# read_applied <profile>: sets APPLIED_SPLIT, APPLIED_ROUTES and APPLIED_ADDRESSES, each "<name> <address>", to what
+# openfortivpn-split has applied to the tunnel. Fails while it has not applied anything
+read_applied() {
+  local kind value
+  APPLIED_SPLIT="" APPLIED_ROUTES=() APPLIED_ADDRESSES=()
+  {
+    while read -r kind value; do
+      case "$kind" in
+      split) APPLIED_SPLIT="$value" ;;
+      route) APPLIED_ROUTES+=("$value") ;;
+      address) APPLIED_ADDRESSES+=("$value") ;;
+      esac
+    done <"$SPLIT_RUN_DIR/$1/applied"
+  } 2>/dev/null
+}
+
+# read_settings <profile>: profile_settings of the profile file. As for the root script, no file is the same as a file
+# without the profile
+read_settings() {
+  local file="$PROFILES_FILE"
+  if [[ ! -e "$file" ]]; then
+    file=/dev/null
+  elif [[ ! -f "$file" || ! -r "$file" ]]; then
+    error "$file cannot be read"
+  fi
+  profile_settings "$1" <"$file" || error "$file:$PROFILES_ERROR"
+}
+
+# read_pending <profile>: read_tunnel and read_settings with their warnings and those of apply_file printed. Sets
+# PENDING to what is left to do until the tunnel follows the profile file: nothing, apply or reconnect, and
+# APPLIED_ADDRESSES to the addresses the tunnel uses
+read_pending() {
+  local warning
+  read_tunnel "$1"
+  read_settings "$1"
+  for warning in "${APPLY_WARNINGS[@]}"; do warn "$warning"; done
+  for warning in "${PROFILES_WARNINGS[@]}"; do warn "$PROFILES_FILE:$warning"; done
+  PENDING="" APPLIED_ADDRESSES=()
+  if [[ "$TUNNEL_MODE" == legacy ]]; then
+    [[ -z "$PROFILE_SPLIT" ]] || PENDING=reconnect
+  elif [[ "$TUNNEL_MODE" == managed ]]; then
+    # Not there yet while the tunnel is coming up
+    read_applied "$1" || return 0
+    # Without a split line the tunnel is a full one
+    [[ "$APPLIED_SPLIT ${APPLIED_ROUTES[*]}" == "${PROFILE_SPLIT:-false} ${PROFILE_ROUTES[*]}" ]] || PENDING=apply
+  fi
+}
+
+# print_effect <profile>: what the profile file means for the tunnel, after read_pending
+print_effect() {
+  case "$PENDING" in
+  reconnect)
+    info "Not used by the current connection, reconnect: fortivpn down && fortivpn up $1"
+    ;;
+  apply)
+    info "The profile file is not applied to the tunnel, apply it: fortivpn routes apply --profile $1"
+    ;;
+  *)
+    case "$TUNNEL_MODE" in
+    managed) info "Applied to the tunnel" ;;
+    legacy) ;; # the file asks for no split tunnel, and the tunnel came up without one
+    *) info "It takes effect when $1 connects" ;;
+    esac
+    ;;
+  esac
+}
+
+# The root part must understand the file and read this one. Compared with the plugin, whose files install.sh copies;
+# the directory of the polkit rule is closed to users
+check_system_part() {
+  local file target unit
+  local -A targets=([saml.conf]="$UNIT_DIR/openfortivpn@.service.d/saml.conf")
+  for file in openfortivpn-profiles.sh openfortivpn-split openfortivpn-saml; do targets[$file]="$LIB_DIR/$file"; done
+  for unit in openfortivpn-split@.service openfortivpn-split-refresh@.service openfortivpn-split-refresh@.timer; do
+    targets[$unit]="$UNIT_DIR/$unit"
+  done
+  for file in "${!targets[@]}"; do
+    target="${targets[$file]}"
+    cmp -s -- "$PLUGIN_DIR/system/$file" "$target" ||
+      error "$target is not that of this version of the plugin, run $PLUGIN_DIR/install.sh"
+  done
+  cmp -s -- "$PROFILE_DIR/split-source" <(printf '%s\n' "$(id -un)" "$PROFILES_FILE") ||
+    error "$PROFILE_DIR/split-source does not name $PROFILES_FILE, run $PLUGIN_DIR/install.sh"
+}
+
+# Takes PROFILES_LOCK until the end of the command. The programs started later inherit it on purpose: when this command
+# is killed, the next one still waits for the systemctl it has started
+lock_profiles() {
+  local fd
+  mkdir -p -- "${PROFILES_LOCK%/*}" 2>/dev/null || true
+  { exec {fd}>"$PROFILES_LOCK"; } 2>/dev/null || error "Cannot open $PROFILES_LOCK"
+  flock -w "$PROFILES_LOCK_TIMEOUT" "$fd" ||
+    error "Another fortivpn command is still changing the profiles, try again later"
+}
+
+APPLY_WARNINGS=()
+
+# apply_file <profile>: applies the profile file to the connected tunnel and waits for the result. Sets APPLY_WARNINGS.
+# Returns 1 and sets APPLY_ERROR to the reason; the tunnel is then as it was before. Prints nothing
+apply_file() {
+  local unit="openfortivpn-split@$1.service" old invocation result start line
+  old="$(unit_property "$unit" InvocationID)"
+  start="$(date +%s.%N)"
+  if APPLY_ERROR="$("${SYSTEMCTL[@]}" start "$unit" 2>&1)"; then
+    # Let journald write the last lines. By time: systemd forgets the invocation of a unit that has succeeded
+    sleep 0.5
+    while read -r line; do
+      # openfortivpn-split pads the prefix. read_pending prints the warnings about lines of the profile file
+      [[ ! "$line" =~ ^WARN:\ *(.*)$ || "${BASH_REMATCH[1]}" == "$PROFILES_FILE:"* ]] ||
+        APPLY_WARNINGS+=("${BASH_REMATCH[1]}")
+    done < <(journalctl --no-pager -q -o cat --since "@$start" "_SYSTEMD_UNIT=$unit" 2>/dev/null)
+    return 0
+  fi
+
+  invocation="$(unit_property "$unit" InvocationID)"
+  if [[ -n "$invocation" && "$invocation" != "$old" ]]; then
+    result="$(unit_property "$unit" Result)"
+    if [[ "$result" == timeout ]]; then
+      APPLY_ERROR="it took too long"
+    else
+      # Let journald write the last lines of the invocation
+      sleep 0.5
+      APPLY_ERROR="$(last_message "$invocation" "$result")"
+      # openfortivpn-split pads the prefix
+      [[ ! "$APPLY_ERROR" =~ ^ERROR:\ *(.*)$ ]] || APPLY_ERROR="${BASH_REMATCH[1]}"
+    fi
+  else
+    # The unit did not run: the first line of systemctl tells why
+    APPLY_ERROR="${APPLY_ERROR%%$'\n'*}"
+  fi
+  APPLY_ERROR="${APPLY_ERROR%.}"
+  return 1
+}
+
+# change_profile <profile> <profiles_add_route|profiles_remove_route|profiles_set_split> <value>: changes the profile
+# file and applies it to the connected tunnel, or ends the command with the file as it was before. PROFILES_CHANGED is
+# empty when the file already was as asked.
+# Until the change is applied or undone nothing may end this shell: no signal and, with the terminal closed or the
+# reader of the output gone, no output
+change_profile() {
+  local undone="The profile file is as it was before"
+  check_system_part
+  lock_profiles
+  trap '' INT TERM HUP
+  "$2" "$PROFILES_FILE" "$1" "$3" || error "$PROFILES_ERROR"
+  [[ -n "$PROFILES_CHANGED" ]] || return 0
+
+  # After the change: a tunnel that comes up from now on reads the new file
+  read_tunnel "$1"
+  [[ "$TUNNEL_MODE" == managed ]] || return 0
+  if ! apply_file "$1"; then
+    profiles_restore "$PROFILES_FILE" || undone="$PROFILES_ERROR"
+    error "Could not apply the change to the tunnel: $APPLY_ERROR. $undone"
+  fi
+}
+
+# route_value <text>: sets VALUE to the form of the profile file: in lower case, of a URL or <host>:<port> only the
+# host. URL_PORT is the port of the URL as it stands there, empty without one
+route_value() {
+  # Lower case in ASCII only: in a UTF-8 locale the Kelvin sign would become a k
+  local LC_ALL=C
+  VALUE="${1,,}" URL_PORT=""
+  if [[ "$VALUE" != *://* ]]; then
+    [[ ! "$VALUE" =~ ^([^:/]+):[0-9]+$ ]] || VALUE="${BASH_REMATCH[1]}"
+    return 0
+  fi
+  VALUE="${VALUE#*://}"
+  # Browsers take \ for /
+  VALUE="${VALUE%%[/?#\\]*}"
+  # Login and password may hold an @, a host may not
+  VALUE="${VALUE##*@}"
+  [[ "$VALUE" != "["* ]] || error "IPv6 is not supported"
+  [[ "$VALUE" != *:* ]] || URL_PORT="${VALUE#*:}"
+  VALUE="${VALUE%%:*}"
+}
+
+# routes list: what the profile file says, with the addresses the connected tunnel uses for the names
+routes_list() {
+  local value address
+  local -a rows=()
+  local -A addresses=() seen=()
+  read_pending "$PROFILE"
+
+  while read -r value address; do
+    [[ -z "$value" ]] || addresses[$value]+=" $address"
+  done < <(printf '%s\n' "${APPLIED_ADDRESSES[@]}" | sort -V)
+  # One row per value: "<value> <kind> <address>..."
+  for value in "${PROFILE_ROUTES[@]}"; do
+    [[ -z "${seen[$value]:-}" ]] || continue
+    seen[$value]=1
+    check_route "$value"
+    rows+=("$value $ROUTE_KIND${addresses[$value]:-}")
+  done
+
+  if [[ -n "$OPT_JSON" ]]; then
+    printf '%s\n' "${rows[@]}" | jq -Rnc --arg profile "$PROFILE" --arg split "$PROFILE_SPLIT" \
+      --arg pending "$PENDING" '
+      {profile: $profile, split: ($split == "true"), pending: $pending,
+       routes: [inputs | select(. != "") | split(" ") | {value: .[0], kind: .[1], addresses: .[2:]}]}'
+    return
+  fi
+
+  if [[ "$PROFILE_SPLIT" == true ]]; then
+    info "$PROFILE: split tunnel on"
+  else
+    info "$PROFILE: split tunnel off"
+  fi
+  ((${#rows[@]} > 0)) || printf '  The list is empty\n'
+  for value in "${rows[@]}"; do
+    read -r value _ address <<<"$value"
+    printf '  %s\n' "$value${address:+  $address}"
+  done
+  [[ -z "$PENDING" ]] || print_effect "$PROFILE"
+}
+
+cmd_routes() {
+  local action="${1:-}" options="[--profile <profile>]"
+  case "$action" in
+  list)
+    parse_args --json -- "${@:2}"
+    ((${#ARGS[@]} == 0)) || error "Usage: fortivpn routes list $options [--json]"
+    ;;
+  add)
+    parse_args -- "${@:2}"
+    ((${#ARGS[@]} == 1)) || error "Usage: fortivpn routes add $options <name, IPv4 address, subnet or URL>"
+    ;;
+  remove)
+    parse_args -- "${@:2}"
+    ((${#ARGS[@]} == 1)) || error "Usage: fortivpn routes remove $options <value>"
+    ;;
+  apply)
+    parse_args -- "${@:2}"
+    ((${#ARGS[@]} == 0)) || error "Usage: fortivpn routes apply $options"
+    ;;
+  *) error "Usage: fortivpn routes list|add|remove|apply, see fortivpn --help" ;;
+  esac
+  load_profiles_lib
+  select_profile
+
+  case "$action" in
+  list)
+    routes_list
+    return
+    ;;
+  add)
+    route_value "${ARGS[0]}"
+    change_profile "$PROFILE" profiles_add_route "$VALUE"
+    if [[ -n "$PROFILES_CHANGED" ]]; then
+      success "Added $VALUE to $PROFILE"
+    else
+      info "$VALUE is already in the list of $PROFILE"
+    fi
+    ;;
+  remove)
+    route_value "${ARGS[0]}"
+    change_profile "$PROFILE" profiles_remove_route "$VALUE"
+    success "Removed $VALUE from $PROFILE"
+    ;;
+  apply)
+    check_system_part
+    lock_profiles
+    read_tunnel "$PROFILE"
+    if [[ "$TUNNEL_MODE" == managed ]]; then
+      # An invalid file: the reason comes at once and names the line
+      read_settings "$PROFILE"
+      apply_file "$PROFILE" || error "Could not apply the profile file to the tunnel: $APPLY_ERROR"
+    fi
+    ;;
+  esac
+  read_pending "$PROFILE"
+  if [[ -z "$PENDING" && "$PROFILE_SPLIT" != true ]]; then
+    info "The split tunnel of $PROFILE is off, the list is not used. Turn it on: fortivpn split on --profile $PROFILE"
+  else
+    print_effect "$PROFILE"
+  fi
+}
+
+cmd_split() {
+  local value
+  parse_args -- "$@"
+  case "${ARGS[*]}" in
+  on) value=true ;;
+  off) value=false ;;
+  *) error "Usage: fortivpn split on|off [--profile <profile>]" ;;
+  esac
+  load_profiles_lib
+  select_profile
+
+  change_profile "$PROFILE" profiles_set_split "$value"
+  if [[ -n "$PROFILES_CHANGED" ]]; then
+    success "The split tunnel of $PROFILE is ${ARGS[0]}"
+  else
+    info "The split tunnel of $PROFILE is already ${ARGS[0]}"
+  fi
+  read_pending "$PROFILE"
+  print_effect "$PROFILE"
+}
+
+# ────────────────────────────────────────────────────────────────────────────────
+#  Checking an address through the VPN
+# ────────────────────────────────────────────────────────────────────────────────
+
+# `check` prints a result on stdout and exits with 0 when the address accepts a TCP connection through the VPN, with 1
+# when it does not; stderr then holds only warnings. Without a result it exits with 1 and one line with the reason in
+# stderr, and stdout is empty.
+
+# check_target <text>: sets HOST, HOST_KIND (name or address) and PORT. The text may hold a password, a path or a query:
+# no message repeats any of it and no program gets more than the host and the port
+check_target() {
+  local LC_ALL=C text="$1" port=443
+  local expected="Expected a name such as git.example.com or an IPv4 address, with :port if needed, or a URL"
+  if [[ "$text" != *://* ]]; then
+    # Only a URL has more than a host and a port: 10.0.0.0/16 is not an address
+    [[ "$text" != *[/?#\\@]* ]] || error "$expected"
+    [[ "$text" != *:*:* || "$text" == *[!][0-9A-Fa-f:.]* ]] || error "IPv6 is not supported"
+    text="tcp://$text"
+  elif [[ "${text,,}" == http://* ]]; then
+    port=80
+  fi
+
+  route_value "$text"
+  HOST="$VALUE"
+  if ! check_route "$HOST"; then
+    [[ "$ROUTE_ERROR" != *" reserved range "* ]] || error "The address ${ROUTE_ERROR##*: }"
+    error "$expected"
+  fi
+  HOST_KIND="$ROUTE_KIND"
+  PORT="${URL_PORT:-$port}"
+  if [[ ! "$PORT" =~ ^0*[0-9]{1,5}$ ]] || ((10#$PORT < 1 || 10#$PORT > 65535)); then
+    error "The port must be from 1 to 65535"
+  fi
+  PORT=$((10#$PORT))
+}
+
+# through_vpn <address> [from <address>]: whether the route of the address is through ppp0 now
+through_vpn() {
+  [[ "$(ip -4 route get "$@" 2>/dev/null)" == *" dev $TUNNEL "* ]]
+}
+
+# require_tunnel: ends the command unless ppp0 still has TUNNEL_IP, the address it had when the check began
+require_tunnel() {
+  [[ "$(tunnel_ip)" == "$TUNNEL_IP" ]] || error "The VPN went down during the check"
+}
+
+# ask_dns <server> <A|AAAA>: asks for the records of HOST. Sets DNS_STATUS to the status of the answer, TIMEOUT without
+# one, and ANSWER to the records. Takes at most 4 s.
+# The query must not leave through another interface. dig sends it from the address of ppp0: without the interface the
+# kernel refuses that address, and the route is checked for the same address.
+# shortcut: dig cannot bind to the interface itself. A route that moves away from a ppp0 that stays up, in the
+# milliseconds between the check and the query, is not noticed; use an option of dig for that when it gets one
+ask_dns() {
+  local line type data
+  require_tunnel
+  through_vpn "$1" from "$TUNNEL_IP" ||
+    error "The VPN DNS server $1 is not reached through $TUNNEL, the query was not sent"
+  DNS_STATUS=TIMEOUT ANSWER=()
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^\;\;\ -\>\>HEADER\<\<-.*\ status:\ ([A-Z0-9]+), ]]; then
+      DNS_STATUS="${BASH_REMATCH[1]}"
+    elif [[ "$line" != ";"* ]]; then
+      read -r _ _ _ type data <<<"$line"
+      [[ "$type" != "$2" ]] || ANSWER+=("$data")
+    fi
+  done < <(LC_ALL=C timeout 4 dig -r -b "$TUNNEL_IP" "@$1" +time=2 +tries=1 +noall +comments +answer \
+    -q "$HOST" -t "$2" 2>/dev/null)
+}
+
+# resolve_host: sets SERVERS to the IPv4 DNS servers of the VPN, HOST_STATUS to the status of their answer for HOST and
+# ADDRESSES to its addresses as they are; HAS_IPV6 is 1 when it has IPv6 addresses too. As in openfortivpn-split, the
+# answer is that of the first server with an address, also after NXDOMAIN; without one the first NXDOMAIN or NOERROR
+# counts. DNS_WARNING is for the case that the servers disagree: applications get the answer of only one of them
+resolve_host() {
+  local server answered="" output
+  local -a words
+  SERVERS=() HOST_STATUS=TIMEOUT ADDRESSES=() HAS_IPV6="" DNS_WARNING=""
+  command -v dig >/dev/null || error "dig is missing, install the package bind"
+  output="$(resolvectl dns "$TUNNEL" 2>/dev/null)" || true
+  # "Link 7 (ppp0): <server> <server>", broken at 80 characters
+  read -r -d '' -a words <<<"${output#*):}" || true
+  for server in "${words[@]}"; do
+    ! check_route "$server" || [[ "$ROUTE_KIND" != address ]] || SERVERS+=("$server")
+  done
+  ((${#SERVERS[@]} > 0)) || error "The VPN has no IPv4 DNS server to ask for the name"
+
+  for server in "${SERVERS[@]}"; do
+    ask_dns "$server" A
+    if ((${#ANSWER[@]})); then
+      [[ -z "$answered" ]] || DNS_WARNING="the VPN DNS server $answered has no IPv4 address for $HOST, $server has one:\
+ applications may not get it"
+      HOST_STATUS="$DNS_STATUS" ADDRESSES=("${ANSWER[@]}") answered="$server"
+      break
+    elif [[ -z "$answered" && "$DNS_STATUS" != TIMEOUT ]]; then
+      HOST_STATUS="$DNS_STATUS"
+      [[ "$DNS_STATUS" != NOERROR && "$DNS_STATUS" != NXDOMAIN ]] || answered="$server"
+    fi
+  done
+
+  if [[ "$HOST_STATUS" == NOERROR ]]; then
+    ask_dns "$answered" AAAA
+    ((${#ANSWER[@]} == 0)) || HAS_IPV6=1
+  fi
+}
+
+# try_tcp <address>: whether the address accepts a TCP connection to PORT, with nothing sent over it. Sets TCP_ERROR
+# otherwise. The socket is bound to ppp0, so the routes do not matter. Takes at most 6 s.
+# curl would keep the connection open until the server closes it; the unknown telnet option ends it, with code 48, so
+# the sign of success is the time of the connection
+try_tcp() {
+  local output rc=0
+  output="$(LC_ALL=C curl -qsSv --interface "if!$TUNNEL" --noproxy '*' --connect-timeout 5 --max-time 6 -t NONE=1 \
+    -o /dev/null -w '\ntime_connect=%{time_connect}\n' "telnet://$1:$PORT" </dev/null 2>&1)" || rc=$?
+  [[ ! "$output" =~ time_connect=[0-9.]*[1-9] ]] || return 0
+  TCP_ERROR="curl exit status $rc"
+  if ((rc == 28)); then
+    TCP_ERROR="Connection timed out"
+  elif [[ "$output" =~ \ port\ [0-9]+\ failed:\ ([^$'\n']+) ]]; then
+    # The reason of connect(): curl itself calls a refused connection and an unreachable host the same
+    TCP_ERROR="${BASH_REMATCH[1]}"
+  fi
+  return 1
+}
+
+# read_list <profile>: sets LIST_USED to 1 when the split tunnel is on, so that a change of the list moves traffic, and
+# LISTED to what the list then means for DNS: true when it holds HOST or a parent domain, so that applications ask the
+# DNS of the VPN for the name, false when not, empty without a list and for an address. IN_FILE is 1 when the profile
+# file holds HOST itself
+read_list() {
+  local value
+  LIST_USED="" LISTED="" IN_FILE=""
+  read_tunnel "$1"
+  if [[ "$TUNNEL_MODE" == managed ]] && read_applied "$1" && [[ "$APPLIED_SPLIT" == true ]]; then
+    LIST_USED=1
+    if [[ "$HOST_KIND" == name ]]; then
+      LISTED=false
+      for value in "${APPLIED_ROUTES[@]}"; do [[ ".$HOST" != *".$value" ]] || LISTED=true; done
+    fi
+  fi
+
+  # Only for the advice: a file with a mistake is not the concern of this command
+  [[ -f "$PROFILES_FILE" && -r "$PROFILES_FILE" ]] && profile_settings "$1" <"$PROFILES_FILE" || return 0
+  for value in "${PROFILE_ROUTES[@]}"; do [[ "$value" != "$HOST" ]] || IN_FILE=1; done
+}
+
+# print_check <profile> <address> <path> <fix>: the result of cmd_check, with the last address it tried
+print_check() {
+  local profile="$1" address="$2" path="$3" fix="$4"
+  if [[ -n "$OPT_JSON" ]]; then
+    jq -nc --arg host "$HOST" --argjson port "$PORT" --arg status "$HOST_STATUS" --arg servers "${SERVERS[*]}" \
+      --arg addresses "${ADDRESSES[*]}" --arg address "$address" --arg error "$TCP_ERROR" --arg path "$path" \
+      --arg listed "$LISTED" --arg fix "$fix" '
+      def nullable: if . == "" then null else . end;
+      def words: split(" ") | map(select(. != ""));
+      {target: "\($host):\($port)", host: $host, port: $port,
+       dns: {status: ($status | nullable), servers: ($servers | words), addresses: ($addresses | words)},
+       tcp: {ok: ($error == ""), address: ($address | nullable), error: ($error | nullable)},
+       path: ($path | nullable), listed: (if $listed == "" then null else $listed == "true" end),
+       fix: ($fix | nullable)}'
+    return
+  fi
+
+  info "$HOST:$PORT"
+  case "$HOST_STATUS" in
+  "") ;;
+  TIMEOUT) printf 'DNS of the VPN: no answer\n' ;;
+  NOERROR) printf 'DNS of the VPN: NOERROR, %s\n' "${ADDRESSES[*]:-no IPv4 address}" ;;
+  *) printf 'DNS of the VPN: %s\n' "$HOST_STATUS" ;;
+  esac
+  if [[ -z "$TCP_ERROR" ]]; then
+    printf 'TCP through the VPN: connected to %s\n' "$address"
+  elif [[ -n "$address" ]]; then
+    printf 'TCP through the VPN: %s: %s\n' "$address" "$TCP_ERROR"
+  fi
+  case "$path" in
+  vpn)
+    printf 'Route now: through the VPN\n'
+    case "$LISTED $fix" in
+    "false apply") printf 'The tunnel does not use the name yet: applications do not ask the DNS of the VPN for it\n' ;;
+    "false "*) printf 'The applied list does not cover the name: applications do not ask the DNS of the VPN for it\n' ;;
+    esac
+    ;;
+  direct) printf 'Route now: direct, not through the VPN\n' ;;
+  esac
+  case "$fix" in
+  add) printf 'Add it to the list: fortivpn routes add --profile %s %s\n' "$profile" "$HOST" ;;
+  apply) printf 'It is in the list already, apply the list again: fortivpn routes apply --profile %s\n' "$profile" ;;
+  esac
+}
+
+cmd_check() {
+  local unit state profile address path="" fix=""
+  local -a usable=()
+  parse_args --json -- "$@"
+  ((${#ARGS[@]} == 1)) ||
+    error "Usage: fortivpn check [--profile <profile>] <name, IPv4 address, host:port or URL> [--json]"
+  load_profiles_lib
+  check_target "${ARGS[0]}"
+
+  read -r unit state <<<"$(current_instance)"
+  TUNNEL_IP="$(tunnel_ip)"
+  [[ "$state" == active && -n "$TUNNEL_IP" ]] || error "VPN is not connected"
+  profile="$(profile_of "$unit")"
+  # The panel may not know yet that another profile has connected, whose DNS servers must not get the name
+  [[ "${OPT_PROFILE-$profile}" == "$profile" ]] || error "The connected profile is '$profile', not '$OPT_PROFILE'"
+
+  read_list "$profile"
+  if [[ "$HOST_KIND" == address ]]; then
+    SERVERS=() HOST_STATUS="" ADDRESSES=() HAS_IPV6="" DNS_WARNING=""
+    usable=("$HOST")
+  else
+    resolve_host
+    for address in "${ADDRESSES[@]}"; do
+      # An answer such as 127.0.0.1 is not an address in the VPN
+      ! check_route "$address" || usable+=("$address")
+    done
+  fi
+
+  # Where an application goes that is not bound to ppp0
+  for address in "${usable[@]}"; do
+    path=vpn
+    through_vpn "$address" || { path=direct; break; }
+  done
+  # What makes applications use the VPN for it. Adding what the file already holds would change nothing, and without
+  # the split tunnel the list is not used
+  if [[ -n "$LIST_USED" && ("$path" == direct || ("$path" == vpn && "$LISTED" == false)) ]]; then
+    fix=add
+    [[ -z "$IN_FILE" ]] || fix=apply
+  fi
+  # Keeps the last address it tried
+  address="" TCP_ERROR="No address to connect to"
+  for address in "${usable[@]:0:CHECK_ADDRESSES}"; do
+    if try_tcp "$address"; then
+      TCP_ERROR=""
+      break
+    fi
+  done
+  # Without ppp0 the connections fail and the routes are others
+  require_tunnel
+
+  [[ -z "$DNS_WARNING" ]] || warn "$DNS_WARNING"
+  [[ -z "$HAS_IPV6" ]] || warn "$HOST also has IPv6 addresses: applications may use them, and then they bypass the VPN"
+  print_check "$profile" "$address" "$path" "$fix"
+  [[ -z "$TCP_ERROR" ]] || exit 1
+}
+
 usage() {
   cat <<EOF
 Usage: $(basename "$0") <command> [args]
@@ -598,6 +1263,20 @@ Commands:
   toggle              Disconnect when up or connecting, otherwise \`up --last\`
   status [--json]     Show the state: down, connecting, up or failed
   log [profile]       Show the journal of the profile, or of the current or last tunnel
+  check <name, IPv4 address, host:port or URL> [--json]
+                      Ask the DNS servers of the VPN for the name and connect to it through the
+                      VPN, whatever the list says; also show whether applications use the VPN
+                      for it now. The port is 443 unless given; of a URL only the host and the
+                      port are used
+  routes list [--json]
+                      Show the split tunnel list of a profile
+  routes add <name, IPv4 address, subnet or URL>
+                      Add a destination: a name also covers its subdomains in DNS, but not
+                      their addresses; of a URL or host:port only the host is taken
+  routes remove <value>
+                      Remove a destination
+  routes apply        Apply the profile file after you edited it
+  split on|off        Send only the list through the VPN, or everything
   -h, --help          Show this help
 
 \`up\` and \`toggle\` open the browser and print the SAML URL; on a terminal they also copy
@@ -605,6 +1284,13 @@ it, also to the clipboard of a remote terminal (OSC 52). To log in on another de
 the URL there and paste the address its browser ends on (http://127.0.0.1:$SAML_PORT/?id=…)
 while \`up\` waits in the foreground. Alternatively forward port $SAML_PORT from that device:
 ssh -L $SAML_PORT:127.0.0.1:$SAML_PORT <this host>
+
+\`routes\` and \`split\` take --profile <profile>; without it, they mean the connected
+profile, else the only one, or a choice on a terminal. \`check\` takes it too, and then
+refuses to run while another profile is connected. \`routes\` and \`split\` change
+$PROFILES_FILE
+and apply it to the connected tunnel. A change the tunnel refuses is undone. A profile
+that had no split line when it connected needs a reconnect.
 EOF
 }
 
@@ -625,6 +1311,9 @@ down) cmd_down ;;
 toggle) cmd_toggle ;;
 status) cmd_status "$@" ;;
 log) cmd_log "$@" ;;
+check) cmd_check "$@" ;;
+routes) cmd_routes "$@" ;;
+split) cmd_split "$@" ;;
 -h | --help | help) usage ;;
 "")
   usage >&2

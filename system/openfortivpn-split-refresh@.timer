@@ -1,0 +1,20 @@
+# Starts openfortivpn-split-refresh@%i.service every 45 s while the VPN is up.
+# Install as /etc/systemd/system/openfortivpn-split-refresh@.timer.
+#
+# Wants= in the drop-in of openfortivpn@.service starts the timer, so it is not enabled. After=: it waits until the
+# tunnel is up and its routes are set. BindsTo=: it stops with the VPN, also when the VPN fails.
+[Unit]
+Description=Refresh the split tunnel addresses of %i regularly
+BindsTo=openfortivpn@%i.service
+After=openfortivpn@%i.service
+
+# 45 s: when the network goes down for a moment, the kernel drops the route to the VPN gateway, and only the refresh
+# brings it back. `split = false` always needs it, `split = true` when there is a second network. pppd ends the VPN
+# after 4 unanswered echoes, one every 30 s: 120 s after the loss. The route has to be back in less than half of that:
+# TCP repeats a lost packet at doubling intervals, so the tunnel may stay silent for as long again. Not shorter than
+# needed: each refresh asks DNS for all names.
+# AccuracySec= because the default may add a minute to each interval.
+[Timer]
+OnActiveSec=45s
+OnUnitActiveSec=45s
+AccuracySec=5s

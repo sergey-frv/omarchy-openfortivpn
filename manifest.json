@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "sergey-frv.openfortivpn",
   "name": "OpenFortiVPN",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "sergey-frv",
   "license": "MIT",
-  "description": "OpenFortiVPN (SAML) tunnel state, profile switching, login link and log in the Omarchy bar, driven by the fortivpn CLI.",
+  "description": "OpenFortiVPN (SAML) tunnel state, profile switching, split tunnel, login link and log in the Omarchy bar, driven by the fortivpn CLI.",
   "kinds": [
     "service",
     "bar-widget"
@@ -16,7 +16,7 @@
   },
   "barWidget": {
     "displayName": "OpenFortiVPN",
-    "description": "Connect and disconnect FortiGate VPN profiles through fortivpn, open the SAML login link, and view the log.",
+    "description": "Connect and disconnect FortiGate VPN profiles through fortivpn, choose what goes through the VPN, open the SAML login link, and view the log.",
     "category": "Network",
     "allowMultiple": false,
     "defaultSection": "right",
@@ -24,7 +24,8 @@
       "refreshIntervalSec": 15,
       "notifyOnConnect": true,
       "publicIpLookup": true,
-      "toggleKey": "SUPER + ALT + V"
+      "toggleKey": "SUPER + ALT + V",
+      "panelKey": "SUPER + SHIFT + V"
     },
     "schema": [
       {
@@ -53,6 +54,12 @@
         "type": "string",
         "label": "Key that connects the last profile or disconnects (empty: none)",
         "defaultValue": "SUPER + ALT + V"
+      },
+      {
+        "key": "panelKey",
+        "type": "string",
+        "label": "Key that opens the panel (empty: none)",
+        "defaultValue": "SUPER + SHIFT + V"
       }
     ]
   }

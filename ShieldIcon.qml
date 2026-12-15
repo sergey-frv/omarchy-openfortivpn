@@ -1,7 +1,7 @@
 import QtQuick
 import qs.Commons
 import qs.Commons as Commons
-import "Model.js" as Model
+import "model/Labels.js" as Labels
 
 // The shield glyph for the bar and the panel hero. The state picks the tone;
 // "connecting" pulses the glyph's alpha. The pulse drives the color, not
@@ -18,7 +18,7 @@ Text {
   property color accentColor: Commons.Color.accent
   property color errorColor: Commons.Color.urgent
 
-  readonly property var spec: Model.iconSpec(vpnState)
+  readonly property var spec: Labels.iconSpec(vpnState)
   readonly property color tint: spec.tone === "normal" ? normalColor
     : spec.tone === "accent" ? accentColor
     : spec.tone === "error" ? errorColor

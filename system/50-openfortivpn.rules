@@ -1,5 +1,9 @@
 // Lets members of wheel start and stop the openfortivpn@<profile>.service tunnels without a password,
-// locally and over SSH. Install as /etc/polkit-1/rules.d/50-openfortivpn.rules.
+// locally and over SSH, and start openfortivpn-split@<profile>.service, which applies the profile file of the user to
+// the connected tunnel. Install as /etc/polkit-1/rules.d/50-openfortivpn.rules.
+//
+// Only while both unit templates are installed. For StartTransientUnit systemd asks with the same "unit" and "verb", and
+// what keeps a user from starting a unit of his own as root under these names is that the template exists.
 //
 // systemd passes the unit name in "unit" (openfortivpn@work-old.service); "verb" is the job type for
 // start/stop/restart and "reset-failed" for ResetFailedUnit (src/core/dbus-unit.c).
@@ -13,6 +17,9 @@ polkit.addRule(function (action, subject) {
     var verbs = ["start", "stop", "restart", "reset-failed"];
 
     if (/^openfortivpn@[A-Za-z0-9_-]+\.service$/.test(unit) && verbs.indexOf(verb) >= 0) {
+        return polkit.Result.YES;
+    }
+    if (/^openfortivpn-split@[A-Za-z0-9_-]+\.service$/.test(unit) && verb === "start") {
         return polkit.Result.YES;
     }
 

@@ -1,0 +1,18 @@
+# Asks DNS again for the names of the list that is applied to the tunnel of the profile %i and repairs the routes. Its
+# timer starts it. It does not read the profile file: a file that is being edited is not applied.
+# Install as /etc/systemd/system/openfortivpn-split-refresh@.service.
+#
+# The relations to the VPN and the timeout are those of openfortivpn-split@.service.
+# LogLevelMax= keeps "Starting" and "Finished" of every run out of the journal, SyslogLevel= the messages of the script
+# in it.
+[Unit]
+Description=Refresh the split tunnel addresses of %i
+PartOf=openfortivpn@%i.service
+After=openfortivpn@%i.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/openfortivpn-split refresh %i
+TimeoutStartSec=45s
+SyslogLevel=notice
+LogLevelMax=notice

@@ -8,9 +8,13 @@
 # came up and the unit is not being stopped; TimeoutStartSec of the unit ends the attempt.
 # Any other end of openfortivpn ends the wrapper the same way: with its exit status, or by its signal.
 #
+# Before the first start `openfortivpn-split prepare` reads the profile file of the user. For a profile with a split
+# line openfortivpn sets no routes: `openfortivpn-split up` does it once the tunnel is up.
+#
 # No `set -e`: if the wrapper died while the tunnel is up, openfortivpn would lose the reader of its output.
 
 OPENFORTIVPN_BIN="${OPENFORTIVPN_BIN:-/usr/bin/openfortivpn}"
+OPENFORTIVPN_SPLIT="${OPENFORTIVPN_SPLIT:-/usr/local/lib/openfortivpn-split}"
 GIVE_UP_LINE="Finally failed to retrieve SAML authentication token"
 TUNNEL_UP_LINE="Tunnel is up and running."
 
@@ -29,12 +33,29 @@ terminated=""
 interrupted=""
 trap 'terminated=1; interrupted=1' TERM
 
+# Prints the mode, legacy or managed; its messages go to the journal. One mode for all restarts: `up` reads it too
+mode="$("$OPENFORTIVPN_SPLIT" prepare "$profile")"
+status=$?
+# Stopped before openfortivpn started: end by the signal, which systemd counts as a clean stop
+if [[ -n "$terminated" ]]; then
+  trap - TERM
+  kill -s TERM "$$"
+fi
+if ((status != 0)); then
+  exit 1
+fi
+
+args=(-c "/etc/openfortivpn/$profile.conf" --saml-login)
+if [[ "$mode" == managed ]]; then
+  args+=(--set-routes=0)
+fi
+
 while :; do
   gave_up=""
   tunnel_up=""
 
   # The explicit exec makes $! openfortivpn itself, not a subshell around it
-  exec {output}< <(exec "$OPENFORTIVPN_BIN" -c "/etc/openfortivpn/$profile.conf" --saml-login 2>&1)
+  exec {output}< <(exec "$OPENFORTIVPN_BIN" "${args[@]}" 2>&1)
   child=$!
 
   # A SIGTERM that came before the start did not reach the new openfortivpn
